@@ -75,13 +75,29 @@
 
 ### 🔍 智能日志质量过滤（误报消除）
 
-日志采集系统（Filebeat）可能因文件级别映射将 INFO 日志混入 ERROR 查询结果。LogMind 通过 **双层防护** 消除误报：
+日志采集系统（Filebeat）可能因文件级别映射将 INFO 日志混入 ERROR 查询结果。LogMind 通过 **三层防护** 消除误报：
 
 1. **ES 查询层**：使用精准短语匹配 `[ERROR]`、`] ERROR `、`Exception:` 替代散列关键词搜索，避免 JSON 响应中 `"error":""` 字段名被误匹配
-2. **Pipeline 层**：`LogQualityFilterStage` 对每条日志做消息级别二次验证 + 业务噪声检测
+2. **Pipeline 层**：`LogQualityFilterStage` 对每条日志做消息级别二次验证 + 业务噪声检测 + 虚假 ERROR 检测
    - `gy.filetype=error.log` 但 message 解析为 `[INFO]` → 过滤
    - `{"status":true,"success":true}` 纯业务成功响应 → 过滤
+   - 🆕 `log.error("限制缓存 key:{},获取结果:{}")` 无异常指标的 ERROR 日志 → 过滤（虚假 ERROR 检测）
    - 过滤后无有效错误 → 跳过分析和通知，零 Token 消耗
+
+### 🔐 敏感数据保护（LLM 安全屏障）
+
+日志中常见的敏感信息（Token、手机号、账号、身份证等）在发送给外部 LLM 之前自动脱敏，基于**通用数据格式匹配**，所有站点自动覆盖无需逐站配置：
+
+| 数据类型 | 脱敏效果 | 匹配方式 |
+|---------|---------|--------|
+| 手机号 | `18135940826` → `181****0826` | 格式检测 + KV 键名 |
+| Token/UUID | `a97f57ef-9889-...` → `a97f****c4f1` | 44 个通用敏感键名 |
+| 账号 | `wyfa199613` → `wyf****9613` | KV 键名 (`account`, `userId`) |
+| 身份证 | `110101199001011234` → `110101********1234` | 18 位格式检测 |
+| 邮箱 | `admin@example.com` → `adm****@example.com` | 邮箱格式检测 |
+| 错误堆栈 | `NullPointerException: null` | ✅ **完整保留** |
+
+脱敏在两个层级同时生效：Pipeline 主流程（所有日志）+ Agent 工具返回结果（上下文查询）。
 
 ### 🧬 四层智能成本控制
 
@@ -89,8 +105,8 @@ LogMind 通过四层递进式机制，最大程度降低无效分析和 Token �
 
 ```
                           ┌─────────────────────┐
-    ES 查询结果 ─────────▶│ Layer 0: 质量过滤    │  INFO/噪声 → 丢弃 (消除误报)
-                          │ 消息级别二次验证      │
+     ES 查询结果 ─────────▶│ Layer 0: 质量过滤    │  INFO/噪声/虚假ERROR → 丢弃
+                           │ 三层验证+脱敏         │
                           └────────┬────────────┘
                                    │ 有效错误
                           ┌────────▼────────────┐
@@ -111,12 +127,12 @@ LogMind 通过四层递进式机制，最大程度降低无效分析和 Token �
 
 | 层级 | 机制 | 成本 | 效果 |
 |------|------|------|------|
-| **Layer 0** | 消息级别验证 + 噪声检测 | 零 | 消除 INFO 误报，减少无效通知 |
+| **Layer 0** | 消息级别验证 + 噪声检测 + 虚假 ERROR + 脱敏 | 零 | 消除 INFO 误报 + 过滤滥用 log.error() |
 | **Layer 1** | Redis MD5 指纹缓存 | 零 API 调用 | 跳过完全相同的错误 |
 | **Layer 2** | ES 向量 KNN 搜索 | 1 次 Embedding | 跳过语义相似的错误 |
 | **Layer 3** | 完整 Agent 推理 | 完整 LLM 调用 | 全新错误深度分析 |
 
-> **实测效果**：消除 100% INFO 日志误报，配合向量去重可减少 **40-60%** 重复 LLM 调用。
+> **实测效果**：消除 100% INFO 日志误报，过滤滥用 `log.error()` 的常规日志，配合向量去重可减少 **40-60%** 重复 LLM 调用。
 
 ### 🎯 告警优先级决策引擎 (P0/P1/P2)
 
@@ -319,6 +335,10 @@ sequenceDiagram
 | | 🆕 跨业务线关联分析 | ✅ |
 | **智能过滤** | 🆕 Layer 0: 日志质量过滤 (消息级别验证) | ✅ |
 | | 🆕 Layer 0: 业务噪声检测 (JSON 成功响应) | ✅ |
+| | 🆕 Layer 0: 虚假 ERROR 检测 (log.error 滥用过滤) | ✅ |
+| **敏感数据保护** | 🆕 通用敏感数据脱敏引擎 (LLM 发送前清洗) | ✅ |
+| | 🆕 44 个通用敏感键名 + 5 种数据格式自动识别 | ✅ |
+| | 🆕 Pipeline + Agent 工具双层脱敏 | ✅ |
 | **智能去重** | Layer 1: Redis MD5 错误指纹 | ✅ |
 | | Layer 2: 向量语义匹配 (ES KNN) | ✅ |
 | | Layer 3: 分析记忆自动回写 | ✅ |
@@ -652,10 +672,11 @@ LogMind/
 │   │   ├── tenant/              # 租户 + 用户 + 业务线
 │   │   ├── log/                 # ES 日志查询、解析与向量搜索
 │   │   ├── analysis/            # AI 分析 Pipeline
-│   │   │   ├── pipeline.py      # 10 阶段流水线 (含 PriorityDecisionStage)
+│   │   │   ├── pipeline.py      # 10 阶段流水线 (含三层质量过滤 + PriorityDecisionStage)
 │   │   │   ├── agent_stage.py   # AI Agent 多步推理 Stage (含安全保护)
-│   │   │   ├── agent_tools.py   # 7 个 Agent 工具 (Function Calling)
-│   │   │   ├── priority_engine.py  # 🆕 P0/P1/P2 优先级决策引擎
+│   │   │   ├── agent_tools.py   # 7 个 Agent 工具 (Function Calling + 脱敏)
+│   │   │   ├── sensitive_masker.py # 🆕 通用敏感数据脱敏引擎
+│   │   │   ├── priority_engine.py  # P0/P1/P2 优先级决策引擎
 │   │   │   ├── fingerprint_stage.py # Layer 1: MD5 指纹去重
 │   │   │   ├── semantic_dedup.py    # Layer 2: 向量语义去重
 │   │   │   ├── analysis_indexer.py  # Layer 3: 分析结论自动回写
@@ -724,7 +745,7 @@ LogMind/
 - [x] 业务线权重 + 核心路径配置
 - [x] 告警消息带优先级标签
 
-### v1.5 — AI 自动沉淀已知问题库 ✅ ← 当前
+### v1.5 — AI 自动沉淀已知问题库 ✅
 
 - [x] ES 向量索引扩展 (状态/命中数/反馈质量)
 - [x] TTL 24h → 7 天 + 命中自动续期
@@ -732,7 +753,34 @@ LogMind/
 - [x] 反馈→向量库联动 (+1验证/TTL365天, -1排除匹配)
 - [x] 通知标签 (🆕首次发现 / 🔄回归 / 📋已知问题)
 
-### v1.6 — 近期计划
+### v1.6 — 可观测性增强 ✅
+
+- [x] Pipeline 分阶段执行指标 (stage_metrics)
+- [x] Agent 工具调用链建模 (AgentToolCall)
+- [x] 执行追踪 API (`/api/v1/analysis/tasks/{id}/trace`)
+
+### v1.7 — 稳定性修缮 ✅
+
+- [x] cleanup 外键约束修复 (AgentToolCall → AnalysisResult → Task)
+- [x] 告警聚合器 Redis 连接修复 (`get_redis_client()` 统一)
+- [x] Redis 连接泄漏修复 (fingerprint_stage + semantic_dedup)
+- [x] AI-off 路径 stage_metrics 持久化补全
+
+### v1.8 — 安全加固 + 数据保护 ✅
+
+- [x] 通用敏感数据脱敏引擎 (44 个键名 + 5 种格式，所有站点自动覆盖)
+- [x] Pipeline 脱敏 + Agent 工具返回结果脱敏 (双层保护)
+- [x] Agent 工具 LogService 单例统一 (消除 5 处实例化)
+- [x] Agent `get_log_context` 添加 severity 过滤 (防止拉取 INFO/DEBUG)
+
+### v1.9 — 生产日志兼容优化 ✅ ← 当前
+
+- [x] C# 混合级别文件 (`sys.log.txt`) filetype 映射激活
+- [x] 虚假 ERROR 检测 (log.error 滥用过滤)
+- [x] 敏感字段补全 (account/userId/memberId — 来自真实生产日志)
+- [x] 业务噪声检测增强 (中文成功响应模式)
+
+### v2.0 — 近期计划
 
 - [ ] Web 管理界面 (Vue.js / React Dashboard)
 - [ ] 告警规则引擎增强 (关键词 / 正则 / 阈值触发)
