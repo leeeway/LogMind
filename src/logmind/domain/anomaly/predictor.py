@@ -54,6 +54,7 @@ class TrendPredictor:
         self,
         index_pattern: str,
         severity_threshold: str = "error",
+        data_source_id: str | None = None,
     ) -> PredictionResult:
         """
         Predict error trend for the next 30 minutes.
@@ -63,10 +64,10 @@ class TrendPredictor:
           2. Weighted linear regression on last 6h
           3. Extrapolate and classify
         """
-        from logmind.core.elasticsearch import get_es_client
+        from logmind.core.elasticsearch import get_log_client
 
         try:
-            es = get_es_client()
+            es = await get_log_client(data_source_id)
             now = datetime.now(timezone.utc)
 
             hourly_counts = await self._get_hourly_counts(

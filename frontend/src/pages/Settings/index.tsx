@@ -5,6 +5,7 @@ import { providerApi, promptApi, systemApi } from '@/api/services';
 
 const UserManagement = lazy(() => import('./UserManagement'));
 const AuditLog = lazy(() => import('./AuditLog'));
+const DataSourceManagement = lazy(() => import('./DataSourceManagement'));
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -147,6 +148,14 @@ const Settings: React.FC = () => {
                 </div>
                 <Table dataSource={providers} columns={providerColumns} rowKey="id" size="small" loading={provLoading} pagination={false} />
               </>
+            ),
+          },
+          {
+            key: 'datasources', label: '日志数据源',
+            children: (
+              <Suspense fallback={<Spin />}>
+                <DataSourceManagement />
+              </Suspense>
             ),
           },
           {

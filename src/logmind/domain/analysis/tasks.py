@@ -770,6 +770,7 @@ async def _execute_analysis(task_id: str):
         business_line_id=task.business_line_id,
         business_line_name=biz_name,
         es_index_pattern=biz.es_index_pattern,
+        data_source_id=getattr(biz, "data_source_id", None),
         severity_threshold=(
             None
             if full_log_analysis

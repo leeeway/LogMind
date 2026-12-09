@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Table, Tag, Button, Space, Typography, Card, Modal, Form, Input, Select, Switch, message, Tooltip, Progress, Alert, Badge, Popconfirm } from 'antd';
 import { PlusOutlined, EditOutlined, ReloadOutlined, ClusterOutlined, ApiOutlined, ExperimentOutlined, SearchOutlined, EyeOutlined, ThunderboltOutlined } from '@ant-design/icons';
-import { businessLineApi } from '@/api/services';
+import { businessLineApi, dataSourceApi } from '@/api/services';
 
 const { Title, Text } = Typography;
 
@@ -13,6 +13,7 @@ const languageLabels: Record<string, string> = {
 const BusinessLineList: React.FC = () => {
   const navigate = useNavigate();
   const [lines, setLines] = useState<any[]>([]);
+  const [dataSources, setDataSources] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [editId, setEditId] = useState<string | null>(null);
@@ -88,9 +89,17 @@ const BusinessLineList: React.FC = () => {
     } catch (err) { console.error(err); }
   };
 
+  const fetchDataSources = async () => {
+    try {
+      const { data } = await dataSourceApi.list();
+      setDataSources(Array.isArray(data) ? data : []);
+    } catch (err) { console.error(err); }
+  };
+
   useEffect(() => { 
     fetchLines(); 
     fetchDiscovered();
+    fetchDataSources();
   }, []);
 
   const handleDiscover = async () => {
@@ -315,6 +324,16 @@ const BusinessLineList: React.FC = () => {
         <Form form={form} layout="vertical" onFinish={handleSave}>
           <Form.Item name="name" label="服务名称" rules={[{ required: true }]}><Input /></Form.Item>
           <Form.Item name="es_index_pattern" label="ES 索引模式" rules={[{ required: true }]}><Input placeholder="e.g. prod-webserver-*" /></Form.Item>
+          <Form.Item name="data_source_id" label="日志数据源">
+            <Select
+              allowClear
+              placeholder="默认主 ES 集群"
+              options={dataSources.map((ds: any) => ({
+                value: ds.id,
+                label: `${ds.name} (${ds.source_type === 'kibana_proxy' ? 'Kibana Proxy' : 'ES'})`,
+              }))}
+            />
+          </Form.Item>
           <Form.Item name="description" label="描述"><Input.TextArea rows={2} /></Form.Item>
           <Space style={{ width: '100%' }} size={16}>
             <Form.Item name="language" label="语言" initialValue="java" style={{ flex: 1 }}>

@@ -188,11 +188,13 @@ def _register_routes(app: FastAPI):
     from logmind.domain.provider.router import router as provider_router
     from logmind.domain.rag.router import router as rag_router
     from logmind.domain.tenant.audit_router import router as audit_router
+    from logmind.domain.tenant.datasource_router import router as datasource_router
     from logmind.domain.tenant.router import auth_router, biz_router
     from logmind.domain.tenant.router import router as tenant_router
 
     api_router.include_router(auth_router)
     api_router.include_router(tenant_router)
+    api_router.include_router(datasource_router)
     api_router.include_router(biz_router)
     api_router.include_router(provider_router)
     api_router.include_router(prompt_router)

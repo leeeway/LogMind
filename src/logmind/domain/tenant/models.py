@@ -1,7 +1,7 @@
 """
 Tenant Domain — ORM Models
 
-Models: Tenant, User, BusinessLine, DiscoveredIndex
+Models: Tenant, User, LogDataSource, BusinessLine, DiscoveredIndex
 """
 
 from datetime import datetime
@@ -27,6 +27,48 @@ class Tenant(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # Relationships
     users = relationship("User", back_populates="tenant", lazy="selectin")
     business_lines = relationship("BusinessLine", back_populates="tenant", lazy="selectin")
+    data_sources = relationship("LogDataSource", back_populates="tenant", lazy="selectin")
+
+
+class LogDataSource(Base, UUIDPrimaryKeyMixin, TimestampMixin):
+    """
+    External log data source — supports direct Elasticsearch clusters
+    and Kibana Console Proxy spaces (for environments without direct ES access
+    or without cluster-level monitoring permissions).
+    """
+
+    __tablename__ = "log_data_source"
+
+    tenant_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("tenant.id"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="")
+
+    # Connection mode: "es_direct" (direct Elasticsearch) or "kibana_proxy" (Kibana Console Proxy)
+    source_type: Mapped[str] = mapped_column(
+        String(30), default="es_direct", nullable=False
+    )
+
+    # Comma-separated ES host URLs (es_direct) or Kibana base URL (kibana_proxy)
+    # e.g. "http://es-host:9200" or "http://kibana.example.com"
+    hosts: Mapped[str] = mapped_column(String(1000), nullable=False)
+
+    # Kibana space slug (only used when source_type == "kibana_proxy", e.g. "default" or "my-space")
+    kibana_space: Mapped[str] = mapped_column(String(100), default="")
+
+    # Basic Auth credentials (password stored encrypted via Fernet)
+    username: Mapped[str] = mapped_column(String(200), default="")
+    encrypted_password: Mapped[str] = mapped_column(Text, default="")
+
+    verify_certs: Mapped[bool] = mapped_column(Boolean, default=False)
+    request_timeout: Mapped[int] = mapped_column(Integer, default=30)
+
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # Relationships
+    tenant = relationship("Tenant", back_populates="data_sources", foreign_keys=[tenant_id])
 
 
 class User(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -62,6 +104,11 @@ class BusinessLine(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str] = mapped_column(Text, default="")
+
+    # Optional log data source — when None, falls back to the global default ES config
+    data_source_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("log_data_source.id"), nullable=True, default=None, index=True
+    )
 
     # ES index configuration — supports arbitrary patterns
     # Examples: "site-a-*", "prod-webserver-*", "k8s-app-*,k8s-nginx-*"
@@ -186,6 +233,9 @@ class DiscoveredIndex(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     # pending / confirmed / ignored
     status: Mapped[str] = mapped_column(String(20), default="pending")
     business_line_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, default=None
+    )
+    data_source_id: Mapped[str | None] = mapped_column(
         String(36), nullable=True, default=None
     )
 

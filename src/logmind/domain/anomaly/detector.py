@@ -61,6 +61,7 @@ class AnomalyDetector:
         since: datetime | None = None,
         until: datetime | None = None,
         inspect_concrete_faults: bool = False,
+        data_source_id: str | None = None,
     ) -> AnomalyResult:
         """
         Detect anomaly for a single service/index pattern.
@@ -73,10 +74,10 @@ class AnomalyDetector:
 
         Returns AnomalyResult with detection details.
         """
-        from logmind.core.elasticsearch import get_es_client
+        from logmind.core.elasticsearch import get_log_client
 
         try:
-            es = get_es_client()
+            es = await get_log_client(data_source_id)
             now = until or datetime.now(UTC)
             window_start = since or now - timedelta(minutes=window_minutes)
 

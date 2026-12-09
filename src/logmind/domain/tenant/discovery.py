@@ -57,13 +57,39 @@ def parse_service_name(index_name: str, prefix: str = "master-") -> str | None:
     return name if name else None
 
 
-async def _fetch_matching_indices(prefix: str, settings) -> list[str]:
+async def _fetch_matching_indices(
+    prefix: str,
+    settings,
+    data_source_id: str | None = None,
+) -> list[str]:
     """
     Fetch index names matching prefix.
-    Uses _field_caps endpoint to work with index-level read privileges
-    and avoid cluster:monitor/state 403 Forbidden errors from cat.indices.
+    - When using a Kibana Proxy data source, lists index patterns via Kibana Saved Objects.
+    - When using direct ES, prefers _field_caps (works without cluster:monitor/state)
+      and falls back to cat.indices.
     """
     import httpx
+    from logmind.core.elasticsearch import KibanaProxyClient, get_log_client
+
+    if data_source_id:
+        client = await get_log_client(data_source_id)
+        if isinstance(client, KibanaProxyClient):
+            try:
+                patterns = await client.list_index_patterns()
+                if prefix:
+                    return [p for p in patterns if p.startswith(prefix)]
+                return patterns
+            except Exception as e:
+                logger.warning("kibana_proxy_index_scan_failed", error=str(e))
+                return []
+        try:
+            raw_indices = await client.cat.indices(
+                index=f"{prefix}*" if prefix else "*", format="json", h="index"
+            )
+            return [idx.get("index", "") for idx in raw_indices if idx.get("index")]
+        except Exception as e:
+            logger.error("datasource_cat_indices_failed", data_source_id=data_source_id, error=str(e))
+            return []
 
     auth = (
         (settings.es_username, settings.es_password)
@@ -107,9 +133,13 @@ async def _fetch_matching_indices(prefix: str, settings) -> list[str]:
         return []
 
 
-async def discover_indices(tenant_id: str) -> dict:
+async def discover_indices(
+    tenant_id: str,
+    data_source_id: str | None = None,
+    prefix_override: str | None = None,
+) -> dict:
     """
-    Scan ES for master-* indices, group by service name, and upsert
+    Scan ES/Kibana for matching indices, group by service name, and upsert
     into discovered_index table.
 
     Returns dict with counts: {"new": N, "updated": N, "total": N}
@@ -119,11 +149,11 @@ async def discover_indices(tenant_id: str) -> dict:
     from logmind.domain.tenant.models import BusinessLine, DiscoveredIndex
 
     settings = get_settings()
-    prefix = settings.auto_discover_index_prefix
+    prefix = prefix_override if prefix_override is not None else settings.auto_discover_index_prefix
     now = datetime.now(timezone.utc)
 
-    # 1. Fetch matching index names from ES
-    index_names = await _fetch_matching_indices(prefix, settings)
+    # 1. Fetch matching index names from ES / Kibana
+    index_names = await _fetch_matching_indices(prefix, settings, data_source_id=data_source_id)
     if not index_names:
         logger.info("discover_no_matching_indices_found", prefix=prefix)
         return {"new": 0, "updated": 0, "total": 0}
