@@ -348,6 +348,7 @@ async def execute_tool(
     business_line_id: str = "",
     related_services: dict | None = None,
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """
     Execute an agent tool and return the result as a string.
@@ -361,6 +362,7 @@ async def execute_tool(
                 arguments, es_index_pattern, time_from, time_to,
                 business_line_id=business_line_id,
                 language=language,
+                data_source_id=data_source_id,
             )
         elif tool_name == "get_log_context":
             return await _exec_get_log_context(
@@ -368,6 +370,7 @@ async def execute_tool(
                 es_index_pattern,
                 business_line_id=business_line_id,
                 language=language,
+                data_source_id=data_source_id,
             )
         elif tool_name == "count_error_patterns":
             return await _exec_count_error_patterns(
@@ -377,9 +380,12 @@ async def execute_tool(
                 time_to,
                 business_line_id=business_line_id,
                 language=language,
+                data_source_id=data_source_id,
             )
         elif tool_name == "list_available_indices":
-            return await _exec_list_indices(arguments, es_index_pattern)
+            return await _exec_list_indices(
+                arguments, es_index_pattern, data_source_id=data_source_id
+            )
         elif tool_name == "search_knowledge_base":
             return await _exec_search_knowledge_base(arguments, tenant_id=tenant_id)
         elif tool_name == "search_similar_incidents":
@@ -406,6 +412,7 @@ async def execute_tool(
                 time_to,
                 business_line_id=business_line_id,
                 language=language,
+                data_source_id=data_source_id,
             )
         elif tool_name == "compare_time_windows":
             return await _exec_compare_time_windows(
@@ -414,12 +421,14 @@ async def execute_tool(
                 time_to,
                 business_line_id=business_line_id,
                 language=language,
+                data_source_id=data_source_id,
             )
         elif tool_name == "trace_error_chain":
             related_patterns = await _load_related_index_patterns(related_services, tenant_id)
             return await _exec_trace_error_chain(
                 arguments, es_index_pattern, time_to,
                 related_index_patterns=related_patterns,
+                data_source_id=data_source_id,
             )
         elif tool_name == "create_analysis_task":
             return await _exec_create_analysis_task(arguments, es_index_pattern)
@@ -497,6 +506,7 @@ async def _exec_search_logs(
     default_to,
     business_line_id: str = "",
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Execute search_logs tool."""
     from logmind.domain.log.schemas import LogQueryRequest
@@ -519,6 +529,7 @@ async def _exec_search_logs(
         severity=args.get("severity"),
         domain=args.get("domain"),
         business_line_id=business_line_id or None,
+        data_source_id=data_source_id,
         language=language,
         size=size,
     )
@@ -548,6 +559,7 @@ async def _exec_get_log_context(
     index_pattern: str,
     business_line_id: str = "",
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Execute get_log_context tool."""
     from logmind.domain.log.schemas import LogQueryRequest
@@ -569,6 +581,7 @@ async def _exec_get_log_context(
         time_to=ts + timedelta(minutes=window),
         severity=severity,
         business_line_id=business_line_id or None,
+        data_source_id=data_source_id,
         language=language,
         size=size,
     )
@@ -603,6 +616,7 @@ async def _exec_count_error_patterns(
     *,
     business_line_id: str = "",
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Execute count_error_patterns tool."""
 
@@ -612,13 +626,18 @@ async def _exec_count_error_patterns(
     if not t_from or not t_to:
         return json.dumps({"error": "time range is required"})
 
+    stats_kwargs: dict = {
+        "severity": "error",
+        "business_line_id": business_line_id,
+        "language": language,
+    }
+    if data_source_id:
+        stats_kwargs["data_source_id"] = data_source_id
     stats = await log_service.get_log_stats(
         index_pattern,
         t_from,
         t_to,
-        severity="error",
-        business_line_id=business_line_id,
-        language=language,
+        **stats_kwargs,
     )
 
     group_by = args.get("group_by", "filetype")
@@ -641,13 +660,18 @@ async def _exec_count_error_patterns(
     return json.dumps(result, ensure_ascii=False, default=str)
 
 
-async def _exec_list_indices(args: dict, index_pattern: str) -> str:
+async def _exec_list_indices(
+    args: dict, index_pattern: str, data_source_id: str | None = None
+) -> str:
     """Execute list_available_indices tool."""
     pattern = index_pattern.strip() if index_pattern else ""
     if not pattern:
         return json.dumps({"error": "index pattern is required"})
 
-    indices = await log_service.list_indices(pattern)
+    if data_source_id:
+        indices = await log_service.list_indices(pattern, data_source_id=data_source_id)
+    else:
+        indices = await log_service.list_indices(pattern)
 
     return json.dumps({
         "count": len(indices),
@@ -965,16 +989,17 @@ async def _exec_get_service_health(
     *,
     business_line_id: str = "",
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Query service health metrics from ES: error rate, total count, hourly trend."""
-    from logmind.core.elasticsearch import get_es_client
+    from logmind.core.elasticsearch import get_log_client
     from logmind.domain.log.service import build_severity_filter
 
     hours_back = min(args.get("hours_back", 6), 24)
     now = default_to or datetime.now(timezone.utc)
     since = now - timedelta(hours=hours_back)
 
-    es = get_es_client()
+    es = await get_log_client(data_source_id)
     error_filter = await build_severity_filter(
         "error",
         business_line_id=business_line_id,
@@ -1048,9 +1073,10 @@ async def _exec_compare_time_windows(
     *,
     business_line_id: str = "",
     language: str | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Compare error distribution between two time windows."""
-    from logmind.core.elasticsearch import get_es_client
+    from logmind.core.elasticsearch import get_log_client
     from logmind.domain.log.service import build_severity_filter
 
     window_hours = min(args.get("window_hours", 1), 6)
@@ -1058,7 +1084,7 @@ async def _exec_compare_time_windows(
     current_start = now - timedelta(hours=window_hours)
     prev_start = current_start - timedelta(hours=window_hours)
 
-    es = get_es_client()
+    es = await get_log_client(data_source_id)
     error_filter = await build_severity_filter(
         "error",
         business_line_id=business_line_id,
@@ -1123,9 +1149,10 @@ async def _exec_trace_error_chain(
     index_pattern: str,
     default_to,
     related_index_patterns: list[str] | None = None,
+    data_source_id: str | None = None,
 ) -> str:
     """Trace error chain across related services."""
-    from logmind.core.elasticsearch import get_es_client
+    from logmind.core.elasticsearch import get_log_client
     from logmind.domain.analysis.sensitive_masker import mask_sensitive
 
     keyword = args.get("error_keyword", "")
@@ -1139,7 +1166,7 @@ async def _exec_trace_error_chain(
     if not search_index:
         return "未配置可搜索的服务索引。"
 
-    es = get_es_client()
+    es = await get_log_client(data_source_id)
 
     # Search only the current service and explicitly configured related services.
     body = {

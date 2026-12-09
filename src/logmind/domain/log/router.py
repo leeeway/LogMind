@@ -23,13 +23,13 @@ from logmind.domain.tenant.access import (
 router = APIRouter(prefix="/logs", tags=["Logs"])
 
 
-async def _resolve_index_pattern(
+async def _resolve_business_line_target(
     session: DBSession,
     user: CurrentUser,
     index_pattern: str | None,
     business_line_id: str | None,
-) -> str:
-    """Resolve an ES index pattern from a tenant-owned business line."""
+) -> tuple[str, str | None]:
+    """Resolve ES index pattern and optional data_source_id from a tenant-owned business line."""
     biz = await get_active_business_line_or_404(
         session,
         user.tenant_id,
@@ -38,13 +38,29 @@ async def _resolve_index_pattern(
     if not biz.es_index_pattern:
         raise HTTPException(status_code=400, detail="Business line has no ES index pattern")
 
-    return biz.es_index_pattern
+    return biz.es_index_pattern, getattr(biz, "data_source_id", None)
+
+
+async def _resolve_index_pattern(
+    session: DBSession,
+    user: CurrentUser,
+    index_pattern: str | None,
+    business_line_id: str | None,
+) -> str:
+    """Backward-compatible wrapper returning only the resolved ES index pattern."""
+    pattern, _ = await _resolve_business_line_target(
+        session=session,
+        user=user,
+        index_pattern=index_pattern,
+        business_line_id=business_line_id,
+    )
+    return pattern
 
 
 @router.post("/search", response_model=LogQueryResponse)
 async def search_logs(req: LogQueryRequest, session: DBSession, user: CurrentUser):
     """Search logs from Elasticsearch."""
-    resolved_index_pattern = await _resolve_index_pattern(
+    resolved_index_pattern, resolved_ds_id = await _resolve_business_line_target(
         session=session,
         user=user,
         index_pattern=req.index_pattern,
@@ -54,6 +70,7 @@ async def search_logs(req: LogQueryRequest, session: DBSession, user: CurrentUse
         update={
             "index_pattern": resolved_index_pattern,
             "business_line_id": req.business_line_id,
+            "data_source_id": resolved_ds_id,
         }
     )
     return await log_service.search_logs(safe_req)
@@ -70,13 +87,18 @@ async def get_log_stats(
     """Get log statistics for the last N hours."""
     time_to = datetime.utcnow()
     time_from = time_to - timedelta(hours=hours)
-    resolved_index_pattern = await _resolve_index_pattern(
+    resolved_index_pattern, resolved_ds_id = await _resolve_business_line_target(
         session=session,
         user=user,
         index_pattern=index_pattern,
         business_line_id=business_line_id,
     )
-    return await log_service.get_log_stats(resolved_index_pattern, time_from, time_to)
+    return await log_service.get_log_stats(
+        resolved_index_pattern,
+        time_from,
+        time_to,
+        data_source_id=resolved_ds_id,
+    )
 
 
 @router.get("/indices", response_model=list[ESIndexInfo])
@@ -92,7 +114,9 @@ async def list_indices(
     for biz in biz_lines:
         if not biz.es_index_pattern:
             continue
-        for idx in await log_service.list_indices(biz.es_index_pattern):
+        for idx in await log_service.list_indices(
+            biz.es_index_pattern, data_source_id=getattr(biz, "data_source_id", None)
+        ):
             if fnmatch.fnmatch(idx.name, pattern):
                 by_name[idx.name] = idx
 

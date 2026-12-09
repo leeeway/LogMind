@@ -144,6 +144,7 @@ async def create_business_line(
         name=req.name,
         description=req.description,
         es_index_pattern=req.es_index_pattern,
+        data_source_id=req.data_source_id or None,
         log_parse_config=json.dumps(req.log_parse_config),
         default_filters=json.dumps(req.default_filters),
         severity_threshold=req.severity_threshold,
@@ -191,6 +192,8 @@ async def update_business_line(
 ):
     """Update a business line."""
     values = req.model_dump(exclude_none=True)
+    if "data_source_id" in values and not values["data_source_id"]:
+        values["data_source_id"] = None
     if "log_parse_config" in values:
         values["log_parse_config"] = json.dumps(values["log_parse_config"])
     if "default_filters" in values:

@@ -108,6 +108,7 @@ class ErrorBaselineStage(PipelineStage):
                 severity="error",
                 business_line_id=ctx.business_line_id,
                 language=ctx.language,
+                data_source_id=ctx.data_source_id,
             )
             if count > 0:
                 daily_counts.append(count)
@@ -126,6 +127,7 @@ class ErrorBaselineStage(PipelineStage):
         severity: str | None = None,
         business_line_id: str = "",
         language: str | None = None,
+        data_source_id: str | None = None,
     ) -> int:
         """Count errors in ES using the count API (lightweight, no docs returned)."""
         filter_clauses = [
@@ -158,7 +160,8 @@ class ErrorBaselineStage(PipelineStage):
         }
 
         try:
-            result = await self.log_service.es.count(
+            es_client = await self.log_service._get_client(data_source_id)
+            result = await es_client.count(
                 index=index_pattern,
                 body=body,
             )

@@ -197,14 +197,18 @@ async def _patrol_single(business_line_id: str):
         since = max(since, now - timedelta(minutes=settings.analysis_patrol_max_catchup_minutes))
         # Inspect content as well as configured language: mislabelled C# sites
         # must not miss exceptions. The parser requires .NET/SDK evidence.
-        anomaly = await anomaly_detector.detect(
-            index_pattern=biz.es_index_pattern,
-            window_minutes=settings.effective_anomaly_window_minutes,
-            severity_threshold=biz.severity_threshold,
-            since=since,
-            until=now,
-            inspect_concrete_faults=settings.analysis_concrete_fault_enabled,
-        )
+        biz_ds_id = getattr(biz, "data_source_id", None)
+        detect_kwargs: dict = {
+            "index_pattern": biz.es_index_pattern,
+            "window_minutes": settings.effective_anomaly_window_minutes,
+            "severity_threshold": biz.severity_threshold,
+            "since": since,
+            "until": now,
+            "inspect_concrete_faults": settings.analysis_concrete_fault_enabled,
+        }
+        if biz_ds_id:
+            detect_kwargs["data_source_id"] = biz_ds_id
+        anomaly = await anomaly_detector.detect(**detect_kwargs)
         metadata = {
             "trigger": anomaly.trigger,
             "current_errors": anomaly.current_errors,
@@ -304,10 +308,13 @@ async def _patrol_single(business_line_id: str):
 
         # ── Predictive Alerting ───────────────────────────
         # Z-Score is normal now, but check if trend is rising toward threshold
-        prediction = await trend_predictor.predict(
-            index_pattern=biz.es_index_pattern,
-            severity_threshold=biz.severity_threshold,
-        )
+        predict_kwargs: dict = {
+            "index_pattern": biz.es_index_pattern,
+            "severity_threshold": biz.severity_threshold,
+        }
+        if biz_ds_id:
+            predict_kwargs["data_source_id"] = biz_ds_id
+        prediction = await trend_predictor.predict(**predict_kwargs)
 
         if prediction.predicted_level in ("warning", "critical") and prediction.trend_direction == "rising":
             logger.warning(

@@ -29,6 +29,7 @@ class LogFetchStage(PipelineStage):
             severity=ctx.severity_threshold,
             language=ctx.language,
             business_line_id=ctx.business_line_id,
+            data_source_id=ctx.data_source_id,
             extra_filters=ctx.extra_filters,
             size=10000,  # Maximum ES window; preprocessing samples with temporal diversity
         )
@@ -37,8 +38,9 @@ class LogFetchStage(PipelineStage):
         refs = ctx.log_metadata.get("patrol", {}).get("evidence_refs", [])
         if refs:
             # Pin rare trigger evidence even when the ordinary fetch hits 10k.
-            from logmind.core.elasticsearch import get_es_client
-            response = await get_es_client().mget(docs=[
+            from logmind.core.elasticsearch import get_log_client
+            es_client = await get_log_client(ctx.data_source_id)
+            response = await es_client.mget(docs=[
                 {"_index": ref["index"], "_id": ref["id"]} for ref in refs[:20]
             ])
             for doc in response.get("docs", []):

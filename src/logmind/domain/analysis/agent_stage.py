@@ -165,6 +165,7 @@ class AgentInferenceStage(PipelineStage):
                                 business_line_id=ctx.business_line_id,
                                 related_services=ctx.related_services,
                                 language=ctx.language,
+                                data_source_id=ctx.data_source_id,
                             )
                         except Exception as tool_exc:
                             result = json.dumps({"error": str(tool_exc)})

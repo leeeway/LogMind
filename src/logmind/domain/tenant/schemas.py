@@ -73,6 +73,11 @@ class BusinessLineCreate(BaseModel):
         max_length=500,
         description="ES index pattern(s), comma-separated. e.g. 'site-a-*,site-b-*'",
     )
+    data_source_id: str | None = Field(
+        None,
+        max_length=36,
+        description="Optional log data source ID. Omit to use default ES cluster.",
+    )
     log_parse_config: dict = Field(default_factory=dict)
     default_filters: dict = Field(default_factory=dict)
     severity_threshold: str = Field("error", pattern=r"^(debug|info|warning|error|critical)$")
@@ -113,6 +118,7 @@ class BusinessLineUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     es_index_pattern: str | None = None
+    data_source_id: str | None = None
     log_parse_config: dict | None = None
     default_filters: dict | None = None
     severity_threshold: str | None = None
@@ -132,6 +138,7 @@ class BusinessLineResponse(BaseSchema):
     name: str
     description: str = ""
     es_index_pattern: str
+    data_source_id: str | None = None
     severity_threshold: str = "error"
     language: str = "java"
     field_mapping: dict = Field(default_factory=dict)

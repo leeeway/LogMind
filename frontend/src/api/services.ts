@@ -80,6 +80,17 @@ export const providerApi = {
   health: () => client.get('/providers/health'),
 };
 
+export const dataSourceApi = {
+  list: () => client.get('/datasources'),
+  create: (data: Record<string, unknown>) => client.post('/datasources', data),
+  update: (id: string, data: Record<string, unknown>) => client.put(`/datasources/${id}`, data),
+  remove: (id: string) => client.delete(`/datasources/${id}`),
+  testConfig: (data: Record<string, unknown>) => client.post('/datasources/test', data),
+  testSaved: (id: string) => client.post(`/datasources/${id}/test`),
+  listIndices: (id: string, pattern = '*') =>
+    client.get(`/datasources/${id}/indices`, { params: { pattern } }),
+};
+
 export const promptApi = {
   list: () => client.get('/prompts'),
   get: (id: string) => client.get(`/prompts/${id}`),

@@ -296,6 +296,11 @@ class LogService:
 
         return get_es_client()
 
+    async def _get_client(self, data_source_id: str | None = None):
+        from logmind.core.elasticsearch import get_log_client
+
+        return await get_log_client(data_source_id)
+
     async def search_logs(self, request: LogQueryRequest) -> LogQueryResponse:
         """
         Search logs from ES with flexible filtering.
@@ -403,7 +408,8 @@ class LogService:
             "_source": True,
         }
 
-        result = await self.es.search(index=request.index_pattern, body=body)
+        es_client = await self._get_client(request.data_source_id)
+        result = await es_client.search(index=request.index_pattern, body=body)
 
         logs = []
         for hit in result["hits"]["hits"]:
@@ -445,6 +451,7 @@ class LogService:
         severity: str | None = None,
         business_line_id: str = "",
         language: str | None = None,
+        data_source_id: str | None = None,
     ) -> LogStatsResponse:
         """Get log statistics with aggregations."""
         filters = [
@@ -505,7 +512,8 @@ class LogService:
             },
         }
 
-        result = await self.es.search(index=index_pattern, body=body)
+        es_client = await self._get_client(data_source_id)
+        result = await es_client.search(index=index_pattern, body=body)
         aggs = result.get("aggregations", {})
 
         return LogStatsResponse(
@@ -532,13 +540,16 @@ class LogService:
             ],
         )
 
-    async def list_indices(self, pattern: str = "*") -> list[ESIndexInfo]:
+    async def list_indices(
+        self, pattern: str = "*", data_source_id: str | None = None
+    ) -> list[ESIndexInfo]:
         """
         List ES indices matching a pattern.
         Supports both regular indices and .ds-* data stream backing indices.
         """
         try:
-            indices = await self.es.cat.indices(
+            es_client = await self._get_client(data_source_id)
+            indices = await es_client.cat.indices(
                 index=pattern, format="json", h="index,docs.count,store.size,status"
             )
             return [

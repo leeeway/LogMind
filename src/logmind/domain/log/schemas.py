@@ -32,6 +32,9 @@ class LogQueryRequest(BaseModel):
     business_line_id: str | None = Field(
         None, description="Business line context for learned error-signal scoping."
     )
+    data_source_id: str | None = Field(
+        None, description="Optional log data source ID. Falls back to default ES when omitted."
+    )
     extra_filters: dict = Field(default_factory=dict)
     size: int = Field(5000, ge=1, le=10000)
     sort_order: str = Field("desc", pattern=r"^(asc|desc)$")

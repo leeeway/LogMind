@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Query, WebSocket, WebSocketDisconnect
 
-from logmind.core.elasticsearch import get_es_client
+from logmind.core.elasticsearch import get_es_client, get_log_client
 from logmind.core.logging import get_logger
 from logmind.core.security import decode_access_token
 from logmind.domain.log.service import LogService, build_base_severity_filter
@@ -54,6 +54,7 @@ async def _fetch_latest_logs(
     size: int = MAX_LOGS_PER_PUSH,
     *,
     newest_first: bool = False,
+    data_source_id: str | None = None,
 ) -> tuple[list[dict], datetime, str | None]:
     """Fetch logs newer than ``since``.
 
@@ -62,7 +63,7 @@ async def _fetch_latest_logs(
     stale logs. The third return value contains a query error for the WebSocket
     client; an empty result is otherwise a valid response.
     """
-    es = get_es_client()
+    es = await get_log_client(data_source_id) if data_source_id else get_es_client()
     if not es:
         return [], since, "Elasticsearch 未配置或当前不可用"
 
@@ -180,8 +181,10 @@ def _clamp_lookback_seconds(value: object) -> int:
     return max(MIN_LOOKBACK_SECONDS, min(seconds, MAX_LOOKBACK_SECONDS))
 
 
-async def _resolve_live_tail_index(tenant_id: str, business_line_id: str | None) -> str:
-    """Resolve a live-tail subscription to a tenant-owned business line index."""
+async def _resolve_live_tail_target(
+    tenant_id: str, business_line_id: str | None
+) -> tuple[str, str | None]:
+    """Resolve a live-tail subscription to a tenant-owned business line index and datasource."""
     from logmind.core.database import get_db_context
     from logmind.domain.tenant.access import get_active_business_line_or_404
 
@@ -193,7 +196,7 @@ async def _resolve_live_tail_index(tenant_id: str, business_line_id: str | None)
         )
         if not biz.es_index_pattern:
             raise ValueError("Business line has no ES index pattern")
-        return biz.es_index_pattern
+        return biz.es_index_pattern, getattr(biz, "data_source_id", None)
 
 
 def _extract_level(src: dict) -> str:
@@ -224,6 +227,7 @@ async def live_tail_endpoint(websocket: WebSocket, token: str = Query(...)):
 
     # State
     index_pattern = ""
+    data_source_id: str | None = None
     filters: dict = {}
     paused = True
     cursor = datetime.now(timezone.utc) - timedelta(seconds=DEFAULT_LOOKBACK_SECONDS)
@@ -259,7 +263,7 @@ async def live_tail_endpoint(websocket: WebSocket, token: str = Query(...)):
 
                 if action == "subscribe":
                     try:
-                        index_pattern = await _resolve_live_tail_index(
+                        index_pattern, data_source_id = await _resolve_live_tail_target(
                             tenant_id,
                             msg.get("business_line_id"),
                         )
@@ -331,6 +335,7 @@ async def live_tail_endpoint(websocket: WebSocket, token: str = Query(...)):
                     filters,
                     size=INITIAL_LOG_LIMIT if was_initial_load else MAX_LOGS_PER_PUSH,
                     newest_first=was_initial_load,
+                    data_source_id=data_source_id,
                 )
 
                 if query_error:

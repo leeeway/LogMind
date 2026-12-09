@@ -46,6 +46,7 @@ class PipelineContext:
     business_line_id: str
     business_line_name: str = ""
     es_index_pattern: str = ""
+    data_source_id: str | None = None
     severity_threshold: str | None = "error"
     full_log_analysis: bool = False
     time_from: datetime | None = None
