@@ -1549,14 +1549,20 @@ async def _run_http_attack_check(
         for s in (getattr(settings, "http_access_allowed_suffixes", "") or "").split(",")
         if s.strip()
     )
+    allowlist_ips = tuple(
+        ip.strip()
+        for ip in (getattr(settings, "http_access_attack_allowlist_ips", "") or "").split(",")
+        if ip.strip()
+    )
     cfg = AttackConfig(
         min_probe_hits=int(getattr(settings, "http_access_attack_min_probe_hits", 30)),
         min_unique_paths=int(getattr(settings, "http_access_attack_min_unique_paths", 10)),
-        min_exploit_hits=int(getattr(settings, "http_access_attack_min_exploit_hits", 5)),
+        min_exploit_hits=int(getattr(settings, "http_access_attack_min_exploit_hits", 20)),
         cc_ip_min_requests=int(getattr(settings, "http_access_attack_cc_ip_min_requests", 1500)),
         cc_ip_share_threshold=float(getattr(settings, "http_access_attack_cc_ip_share_threshold", 0.25)),
         bruteforce_min_hits=int(getattr(settings, "http_access_attack_bruteforce_min_hits", 100)),
         cooldown_minutes=int(getattr(settings, "http_access_attack_cooldown_minutes", 30)),
+        allowlist_ips=allowlist_ips,
     )
 
     es = es_client or get_es_client()

@@ -265,3 +265,19 @@ def test_ignored_sites_and_cdn_game_downloads_do_not_alert():
         ],
     )
     assert evaluate_client_ip_stats(cdn_dl, AttackConfig()) == []
+
+
+def test_allowlisted_ip_and_cidr_are_never_flagged():
+    """Trusted partner/subsidiary egress IPs or CIDRs in allowlist_ips must not alert."""
+    stats = ClientIPStats(
+        site="interface.example.com",
+        client_ip="198.51.100.30",
+        total_requests=3500,
+        site_total_requests=6000,
+        site_5xx_count=0,
+        sample_requests=["[200] GET /user/auth/?sign=abc HTTP/1.1"],
+    )
+    assert evaluate_client_ip_stats(stats, AttackConfig(allowlist_ips=("198.51.100.30",))) == []
+    assert evaluate_client_ip_stats(stats, AttackConfig(allowlist_ips=("198.51.100.0/24",))) == []
+    # Without allowlist, the same traffic triggers cc_flood
+    assert len(evaluate_client_ip_stats(stats, AttackConfig())) == 1

@@ -166,6 +166,7 @@ class Settings(BaseSettings):
     http_access_attack_cc_ip_share_threshold: float = 0.25
     http_access_attack_bruteforce_min_hits: int = 100
     http_access_attack_cooldown_minutes: int = 30
+    http_access_attack_allowlist_ips: str = ""  # Comma-separated trusted IPs/CIDRs (e.g. "203.0.113.10,198.51.100.0/24")
 
     @property
     def http_access_index_list(self) -> tuple[str, ...]:
