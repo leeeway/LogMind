@@ -372,7 +372,16 @@ async def _run_scheduled_http_access_patrol() -> dict[str, Any]:
         logger.info("http_access_patrol_overlap_skipped")
         return result
     try:
-        return await _run_http_access_patrol()
+        patrol_result = await _run_http_access_patrol()
+        if getattr(settings, "http_access_attack_detection_enabled", True):
+            try:
+                now_utc = datetime.now(UTC).replace(second=0, microsecond=0)
+                t_from = now_utc - timedelta(minutes=settings.http_access_window_minutes)
+                attack_summary = await _run_http_attack_check(settings, t_from, now_utc)
+                patrol_result["attack_detection"] = attack_summary
+            except Exception as attack_exc:
+                logger.warning("http_access_attack_check_failed", error=str(attack_exc))
+        return patrol_result
     except Exception as exc:
         await http_access_alert_state.save_run_snapshot(
             {
@@ -1509,6 +1518,95 @@ async def _send_notification(message: str) -> bool:
         message,
         webhook_url=settings.http_access_webhook_url or None,
     )
+
+
+async def _run_http_attack_check(
+    settings,
+    time_from: datetime,
+    time_to: datetime,
+    *,
+    es_client=None,
+) -> dict[str, Any]:
+    """
+    Run multi-probe network attack detection on Nginx/Ingress access logs
+    with per-(site, attack_type, client_ip) Redis cooldown deduplication.
+    """
+    from logmind.core.elasticsearch import get_es_client
+    from logmind.core.redis import get_redis_client
+    from logmind.domain.http_access.attack_detector import (
+        AttackConfig,
+        build_attack_notification,
+        detect_attacks_from_es,
+    )
+
+    indexes = [
+        idx.strip()
+        for idx in (getattr(settings, "http_access_indexes", "") or "").split(",")
+        if idx.strip()
+    ]
+    suffixes = tuple(
+        s.strip().lower().lstrip(".")
+        for s in (getattr(settings, "http_access_allowed_suffixes", "") or "").split(",")
+        if s.strip()
+    )
+    cfg = AttackConfig(
+        min_probe_hits=int(getattr(settings, "http_access_attack_min_probe_hits", 30)),
+        min_unique_paths=int(getattr(settings, "http_access_attack_min_unique_paths", 10)),
+        min_exploit_hits=int(getattr(settings, "http_access_attack_min_exploit_hits", 5)),
+        cc_ip_min_requests=int(getattr(settings, "http_access_attack_cc_ip_min_requests", 1500)),
+        cc_ip_share_threshold=float(getattr(settings, "http_access_attack_cc_ip_share_threshold", 0.25)),
+        bruteforce_min_hits=int(getattr(settings, "http_access_attack_bruteforce_min_hits", 100)),
+        cooldown_minutes=int(getattr(settings, "http_access_attack_cooldown_minutes", 30)),
+    )
+
+    es = es_client or get_es_client()
+    findings = await detect_attacks_from_es(
+        es,
+        indexes=indexes,
+        time_from=time_from,
+        time_to=time_to,
+        cfg=cfg,
+        allowed_suffixes=suffixes,
+    )
+    if not findings:
+        return {"detected": 0, "notified": 0}
+
+    cooldown_sec = max(cfg.cooldown_minutes, 1) * 60
+    due_findings = []
+    redis_client = None
+    try:
+        redis_client = get_redis_client()
+    except Exception:
+        redis_client = None
+
+    for finding in findings:
+        if redis_client is not None:
+            try:
+                acquired = await redis_client.set(
+                    finding.dedup_key, "1", nx=True, ex=cooldown_sec
+                )
+                if not acquired:
+                    continue
+            except Exception:
+                pass
+        due_findings.append(finding)
+
+    if not due_findings:
+        return {"detected": len(findings), "notified": 0, "suppressed_cooldown": len(findings)}
+
+    notified = 0
+    if getattr(settings, "http_access_notification_enabled", False):
+        msg = build_attack_notification(due_findings, time_from, time_to)
+        sent = await _send_notification(msg)
+        if sent:
+            notified = len(due_findings)
+    logger.info(
+        "http_access_attack_detection_done",
+        detected=len(findings),
+        due=len(due_findings),
+        notified=notified,
+    )
+    return {"detected": len(findings), "due": len(due_findings), "notified": notified}
 
 
 async def _persist_alert_history(

@@ -148,6 +148,15 @@ class Settings(BaseSettings):
     http_access_repo_shallow_depth: int = 200
     http_access_git_ca_file: str = ""
     http_access_source_to_ai_enabled: bool = False
+    # ── HTTP Access Network Attack / Probe Detection ────
+    http_access_attack_detection_enabled: bool = True
+    http_access_attack_min_probe_hits: int = 30
+    http_access_attack_min_unique_paths: int = 10
+    http_access_attack_min_exploit_hits: int = 5
+    http_access_attack_cc_ip_min_requests: int = 1500
+    http_access_attack_cc_ip_share_threshold: float = 0.25
+    http_access_attack_bruteforce_min_hits: int = 100
+    http_access_attack_cooldown_minutes: int = 30
 
     @property
     def http_access_index_list(self) -> tuple[str, ...]:

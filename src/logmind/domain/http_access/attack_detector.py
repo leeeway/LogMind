@@ -1,0 +1,519 @@
+"""
+HTTP Access Network Attack & Script-Probe Detector
+
+Precision-first L7 attack detection over Nginx / Ingress JSON access logs:
+1. Strictly excludes normal business HTTP 400 responses (e.g. C#/.NET parameter
+   validation errors) unless accompanied by explicit exploit payload signatures
+   or known scanner User-Agents.
+2. Requires multiple probes / sustained evidence before alerting ("多个探测后才报警")
+   to eliminate isolated single-request noise.
+3. Supports 4 distinct attack classes:
+   - ``script_scan_probe``: Single IP probing many distinct 404/403 paths
+   - ``exploit_payload_probe``: Multiple explicit exploit signatures or scanner UAs
+   - ``cc_flood``: Single IP high-volume flood dominating site traffic
+   - ``api_bruteforce``: High-frequency 401/403/429 POSTs (excluding 400)
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from logmind.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+_DISPLAY_TZ = ZoneInfo("Asia/Shanghai")
+
+# Explicit attack / exploit payload signatures in URI or query string
+_EXPLOIT_URI_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:\.\./|\.\.\\|%2e%2e%2f|%2e%2e/)", re.IGNORECASE),
+    re.compile(r"(?:/\.env\b|/\.git(?:/|$)|/\.svn(?:/|$)|/\.htaccess\b)", re.IGNORECASE),
+    re.compile(r"(?:/wp-login\.php|/wp-admin|/xmlrpc\.php|/phpmyadmin|/phpinfo\.php)", re.IGNORECASE),
+    re.compile(r"(?:/actuator(?:/env|/heapdump|/gateway|/jolokia)|/druid/index\.html)", re.IGNORECASE),
+    re.compile(r"(?:/etc/passwd|/proc/self/environ|/bin/sh|/bin/bash)", re.IGNORECASE),
+    re.compile(r"(?:union(?:\s|\+|%20)+(?:all(?:\s|\+|%20)+)?select|sleep\s*\(|benchmark\s*\(|information_schema)", re.IGNORECASE),
+    re.compile(r"(?:\$\{jndi:|<script\b|javascript:|onerror\s*=|onload\s*=)", re.IGNORECASE),
+)
+
+# Known automated security scanner / brute-force User-Agents
+_SCANNER_UA_RE = re.compile(
+    r"\b(sqlmap|nuclei|nikto|acunetix|nessus|openvas|masscan|zgrab|dirsearch|"
+    r"gobuster|ffuf|wpscan|wfuzz|hydra|burpsuite|nmap|xray|awvs)\b",
+    re.IGNORECASE,
+)
+
+# Sensitive auth / SMS / payment / prize paths for brute-force detection
+_SENSITIVE_API_RE = re.compile(
+    r"(?:login|signin|auth|oauth|token|sms|verify|captcha|register|signup|"
+    r"pay|charge|withdraw|prize|lottery|redeem|password|reset)",
+    re.IGNORECASE,
+)
+
+# ES query_string / wildcard terms for pre-filtering exploit candidates quickly
+_EXPLOIT_ES_SHOULD: list[dict[str, Any]] = [
+    {"match_phrase": {"request": "../"}},
+    {"match_phrase": {"request": "%2e%2e"}},
+    {"match_phrase": {"request": "/.env"}},
+    {"match_phrase": {"request": "/.git"}},
+    {"match_phrase": {"request": "wp-login.php"}},
+    {"match_phrase": {"request": "phpinfo.php"}},
+    {"match_phrase": {"request": "/actuator"}},
+    {"match_phrase": {"request": "/etc/passwd"}},
+    {"match_phrase": {"request": "union select"}},
+    {"match_phrase": {"request": "jndi:"}},
+    {"match_phrase": {"request": "<script"}},
+]
+
+
+def extract_uri_from_request(request_line: str) -> tuple[str, str]:
+    """Parse HTTP request line like ``'GET /api/foo?a=1 HTTP/1.1'`` -> ``('GET', '/api/foo?a=1')``."""
+    parts = (request_line or "").strip().split()
+    if len(parts) >= 2:
+        return parts[0].upper(), parts[1]
+    if len(parts) == 1:
+        return "", parts[0]
+    return "", ""
+
+
+def normalize_probe_path(uri: str) -> str:
+    """Strip query string to count distinct probed paths."""
+    if not uri:
+        return ""
+    return uri.split("?", 1)[0].strip().lower()
+
+
+def is_exploit_or_scanner_request(request_line: str, user_agent: str = "") -> bool:
+    """Return True if the request carries explicit exploit signatures or a scanner UA."""
+    if user_agent and _SCANNER_UA_RE.search(user_agent):
+        return True
+    _, uri = extract_uri_from_request(request_line)
+    if not uri:
+        return False
+    return any(p.search(uri) for p in _EXPLOIT_URI_PATTERNS)
+
+
+def is_sensitive_api_path(request_line: str) -> bool:
+    """Return True if the request targets a sensitive auth/SMS/payment/prize endpoint."""
+    _, uri = extract_uri_from_request(request_line)
+    path = normalize_probe_path(uri)
+    return bool(path and _SENSITIVE_API_RE.search(path))
+
+
+@dataclass
+class AttackConfig:
+    """Thresholds for multi-probe / high-precision network attack detection."""
+
+    min_probe_hits: int = 30
+    min_unique_paths: int = 10
+    min_exploit_hits: int = 5
+    cc_ip_min_requests: int = 1500
+    cc_ip_share_threshold: float = 0.25
+    bruteforce_min_hits: int = 100
+    cooldown_minutes: int = 30
+
+
+@dataclass
+class ClientIPStats:
+    """Aggregated per-(site, client_ip) traffic window statistics."""
+
+    site: str
+    client_ip: str
+    total_requests: int = 0
+    site_total_requests: int = 0
+    site_5xx_count: int = 0
+    status_400_count: int = 0
+    status_401_count: int = 0
+    status_403_count: int = 0
+    status_404_count: int = 0
+    status_429_count: int = 0
+    status_5xx_count: int = 0
+    unique_probe_paths: int = 0
+    exploit_hits: int = 0
+    sensitive_post_rejects: int = 0
+    sample_requests: list[str] = field(default_factory=list)
+    sample_user_agents: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AttackFinding:
+    """Confirmed network attack finding ready for operator notification."""
+
+    site: str
+    attack_type: str  # script_scan_probe | exploit_payload_probe | cc_flood | api_bruteforce
+    severity: str  # P0 | P1
+    client_ip: str
+    request_count: int
+    site_total_requests: int
+    ip_share: float
+    unique_paths: int
+    exploit_hits: int
+    backend_5xx: int
+    summary: str
+    sample_requests: list[str] = field(default_factory=list)
+    sample_user_agents: list[str] = field(default_factory=list)
+
+    @property
+    def dedup_key(self) -> str:
+        return f"http_access:attack:{self.site}:{self.attack_type}:{self.client_ip}"
+
+
+def evaluate_client_ip_stats(
+    stats: ClientIPStats,
+    cfg: AttackConfig | None = None,
+) -> list[AttackFinding]:
+    """
+    Evaluate a single ``(site, client_ip)`` window against precision attack rules.
+
+    Key safety invariants:
+    - Plain HTTP 400 (common in C#/.NET parameter validation) NEVER triggers any rule.
+    - Every rule requires multiple probes / sustained volume before alerting.
+    """
+    cfg = cfg or AttackConfig()
+    findings: list[AttackFinding] = []
+    ip_share = stats.total_requests / max(stats.site_total_requests, 1)
+
+    # 1. Explicit exploit payloads / known security scanner UA (multiple probes required)
+    if stats.exploit_hits >= cfg.min_exploit_hits:
+        sev = "P0" if (stats.site_5xx_count >= 10 or stats.exploit_hits >= cfg.min_exploit_hits * 4) else "P1"
+        findings.append(
+            AttackFinding(
+                site=stats.site,
+                attack_type="exploit_payload_probe",
+                severity=sev,
+                client_ip=stats.client_ip,
+                request_count=stats.exploit_hits,
+                site_total_requests=stats.site_total_requests,
+                ip_share=ip_share,
+                unique_paths=stats.unique_probe_paths,
+                exploit_hits=stats.exploit_hits,
+                backend_5xx=stats.site_5xx_count,
+                summary=(
+                    f"来源 IP {stats.client_ip} 触发 {stats.exploit_hits} 次明确漏洞载荷/扫描器探测"
+                    f"（涉及 {stats.unique_probe_paths} 个不同路径）"
+                ),
+                sample_requests=stats.sample_requests[:5],
+                sample_user_agents=stats.sample_user_agents[:2],
+            )
+        )
+
+    # 2. Script directory / API probing (ONLY 404/403, strictly excludes 400!)
+    probe_rejects = stats.status_404_count + stats.status_403_count
+    if probe_rejects >= cfg.min_probe_hits and stats.unique_probe_paths >= cfg.min_unique_paths:
+        sev = "P0" if (stats.site_5xx_count >= 10 or probe_rejects >= cfg.min_probe_hits * 5) else "P1"
+        findings.append(
+            AttackFinding(
+                site=stats.site,
+                attack_type="script_scan_probe",
+                severity=sev,
+                client_ip=stats.client_ip,
+                request_count=probe_rejects,
+                site_total_requests=stats.site_total_requests,
+                ip_share=ip_share,
+                unique_paths=stats.unique_probe_paths,
+                exploit_hits=stats.exploit_hits,
+                backend_5xx=stats.site_5xx_count,
+                summary=(
+                    f"来源 IP {stats.client_ip} 短时间内连续探测 {stats.unique_probe_paths} 个不同接口/路径"
+                    f"（404: {stats.status_404_count}, 403: {stats.status_403_count}，已排除正常 400）"
+                ),
+                sample_requests=stats.sample_requests[:5],
+                sample_user_agents=stats.sample_user_agents[:2],
+            )
+        )
+
+    # 3. Single-IP CC flood (high volume + dominant share, or massive 429/403 rejections)
+    if (
+        stats.total_requests >= cfg.cc_ip_min_requests
+        and ip_share >= cfg.cc_ip_share_threshold
+    ):
+        sev = "P0" if (stats.site_5xx_count >= 10 or stats.total_requests >= cfg.cc_ip_min_requests * 2) else "P1"
+        findings.append(
+            AttackFinding(
+                site=stats.site,
+                attack_type="cc_flood",
+                severity=sev,
+                client_ip=stats.client_ip,
+                request_count=stats.total_requests,
+                site_total_requests=stats.site_total_requests,
+                ip_share=ip_share,
+                unique_paths=stats.unique_probe_paths,
+                exploit_hits=stats.exploit_hits,
+                backend_5xx=stats.site_5xx_count,
+                summary=(
+                    f"来源 IP {stats.client_ip} 发起高频 CC 请求 {stats.total_requests} 次"
+                    f"（占站点总流量 {ip_share * 100:.1f}%）"
+                ),
+                sample_requests=stats.sample_requests[:5],
+                sample_user_agents=stats.sample_user_agents[:2],
+            )
+        )
+
+    # 4. Sensitive API brute-force (401/403/429 POSTs on auth/sms/pay — excludes 400!)
+    if stats.sensitive_post_rejects >= cfg.bruteforce_min_hits:
+        sev = "P0" if (stats.site_5xx_count >= 10 or stats.sensitive_post_rejects >= cfg.bruteforce_min_hits * 3) else "P1"
+        findings.append(
+            AttackFinding(
+                site=stats.site,
+                attack_type="api_bruteforce",
+                severity=sev,
+                client_ip=stats.client_ip,
+                request_count=stats.sensitive_post_rejects,
+                site_total_requests=stats.site_total_requests,
+                ip_share=ip_share,
+                unique_paths=stats.unique_probe_paths,
+                exploit_hits=stats.exploit_hits,
+                backend_5xx=stats.site_5xx_count,
+                summary=(
+                    f"来源 IP {stats.client_ip} 高频撞库/爆破敏感接口 {stats.sensitive_post_rejects} 次"
+                    f"（401/403/429，已排除业务 400 参数校验）"
+                ),
+                sample_requests=stats.sample_requests[:5],
+                sample_user_agents=stats.sample_user_agents[:2],
+            )
+        )
+
+    return findings
+
+
+async def detect_attacks_from_es(
+    es_client,
+    indexes: list[str],
+    time_from: datetime,
+    time_to: datetime,
+    cfg: AttackConfig | None = None,
+    allowed_suffixes: tuple[str, ...] = (),
+) -> list[AttackFinding]:
+    """
+    Query Nginx / Ingress access logs in ES using lightweight aggregations
+    and evaluate per-(site, client_ip) attack patterns.
+    """
+    cfg = cfg or AttackConfig()
+    if not indexes:
+        return []
+
+    index_expr = ",".join(i.strip() for i in indexes if i.strip())
+    if not index_expr:
+        return []
+
+    body: dict[str, Any] = {
+        "size": 0,
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "range": {
+                            "@timestamp": {
+                                "gte": time_from.isoformat(),
+                                "lte": time_to.isoformat(),
+                            }
+                        }
+                    }
+                ]
+            }
+        },
+        "aggs": {
+            "by_site": {
+                "terms": {"field": "server_name.keyword", "size": 50},
+                "aggs": {
+                    "site_5xx": {
+                        "filter": {
+                            "terms": {"status.keyword": ["500", "502", "503", "504"]}
+                        }
+                    },
+                    "by_ip": {
+                        "terms": {"field": "remote_addr.keyword", "size": 20},
+                        "aggs": {
+                            "status_400": {"filter": {"term": {"status.keyword": "400"}}},
+                            "status_401": {"filter": {"term": {"status.keyword": "401"}}},
+                            "status_403": {"filter": {"term": {"status.keyword": "403"}}},
+                            "status_404": {"filter": {"term": {"status.keyword": "404"}}},
+                            "status_429": {"filter": {"term": {"status.keyword": "429"}}},
+                            "status_5xx": {
+                                "filter": {
+                                    "terms": {"status.keyword": ["500", "502", "503", "504"]}
+                                }
+                            },
+                            "probe_403_404": {
+                                "filter": {"terms": {"status.keyword": ["403", "404"]}},
+                                "aggs": {
+                                    "unique_requests": {
+                                        "cardinality": {"field": "request.keyword"}
+                                    }
+                                },
+                            },
+                            "exploit_candidates": {
+                                "filter": {
+                                    "bool": {
+                                        "should": _EXPLOIT_ES_SHOULD,
+                                        "minimum_should_match": 1,
+                                    }
+                                }
+                            },
+                            "samples": {
+                                "top_hits": {
+                                    "size": 10,
+                                    "_source": ["request", "status", "http_user_agent"],
+                                    "sort": [{"@timestamp": {"order": "desc"}}],
+                                }
+                            },
+                        },
+                    },
+                },
+            }
+        },
+    }
+
+    try:
+        resp = await es_client.search(index=index_expr, body=body, ignore_unavailable=True)
+    except Exception as exc:
+        logger.warning("http_attack_es_scan_failed", error=str(exc))
+        return []
+
+    findings: list[AttackFinding] = []
+    site_buckets = resp.get("aggregations", {}).get("by_site", {}).get("buckets", [])
+    for site_b in site_buckets:
+        site = str(site_b.get("key") or "").strip().lower()
+        if not site:
+            continue
+        if allowed_suffixes and not any(
+            site == s or site.endswith(f".{s}") for s in allowed_suffixes
+        ):
+            continue
+
+        site_total = int(site_b.get("doc_count", 0) or 0)
+        site_5xx = int((site_b.get("site_5xx") or {}).get("doc_count", 0) or 0)
+
+        for ip_b in (site_b.get("by_ip") or {}).get("buckets", []):
+            client_ip = str(ip_b.get("key") or "").strip()
+            if not client_ip:
+                continue
+
+            sample_hits = (
+                (ip_b.get("samples") or {}).get("hits", {}).get("hits", [])
+            )
+            sample_requests: list[str] = []
+            sample_uas: list[str] = []
+            sample_exploit_hits = 0
+            sensitive_post_rejects = 0
+            distinct_sample_paths: set[str] = set()
+
+            for h in sample_hits:
+                src = h.get("_source") or {}
+                req_line = str(src.get("request") or "")
+                ua = str(src.get("http_user_agent") or "")
+                st = str(src.get("status") or "")
+                if req_line and req_line not in sample_requests:
+                    sample_requests.append(f"[{st}] {req_line[:160]}")
+                if ua and ua not in sample_uas:
+                    sample_uas.append(ua[:120])
+                if is_exploit_or_scanner_request(req_line, ua):
+                    sample_exploit_hits += 1
+                method, uri = extract_uri_from_request(req_line)
+                if st in {"403", "404"}:
+                    distinct_sample_paths.add(normalize_probe_path(uri))
+                if method == "POST" and st in {"401", "403", "429"} and is_sensitive_api_path(req_line):
+                    sensitive_post_rejects += 1
+
+            es_exploit_count = int((ip_b.get("exploit_candidates") or {}).get("doc_count", 0) or 0)
+            # If sample UAs match scanner tools, count total non-400 or all hits as exploit probes
+            if any(_SCANNER_UA_RE.search(ua) for ua in sample_uas):
+                es_exploit_count = max(es_exploit_count, int(ip_b.get("doc_count", 0) or 0))
+            else:
+                es_exploit_count = max(es_exploit_count, sample_exploit_hits)
+
+            unique_probe_paths = max(
+                int(
+                    ((ip_b.get("probe_403_404") or {}).get("unique_requests") or {}).get("value", 0)
+                    or 0
+                ),
+                len(distinct_sample_paths),
+            )
+            # Extrapolate sensitive POST rejects conservatively when sample confirms sensitive path
+            auth_rejects = (
+                int((ip_b.get("status_401") or {}).get("doc_count", 0) or 0)
+                + int((ip_b.get("status_403") or {}).get("doc_count", 0) or 0)
+                + int((ip_b.get("status_429") or {}).get("doc_count", 0) or 0)
+            )
+            effective_bruteforce = auth_rejects if sensitive_post_rejects >= 2 else 0
+
+            stats = ClientIPStats(
+                site=site,
+                client_ip=client_ip,
+                total_requests=int(ip_b.get("doc_count", 0) or 0),
+                site_total_requests=site_total,
+                site_5xx_count=site_5xx,
+                status_400_count=int((ip_b.get("status_400") or {}).get("doc_count", 0) or 0),
+                status_401_count=int((ip_b.get("status_401") or {}).get("doc_count", 0) or 0),
+                status_403_count=int((ip_b.get("status_403") or {}).get("doc_count", 0) or 0),
+                status_404_count=int((ip_b.get("status_404") or {}).get("doc_count", 0) or 0),
+                status_429_count=int((ip_b.get("status_429") or {}).get("doc_count", 0) or 0),
+                status_5xx_count=int((ip_b.get("status_5xx") or {}).get("doc_count", 0) or 0),
+                unique_probe_paths=unique_probe_paths,
+                exploit_hits=es_exploit_count,
+                sensitive_post_rejects=effective_bruteforce,
+                sample_requests=sample_requests,
+                sample_user_agents=sample_uas,
+            )
+            findings.extend(evaluate_client_ip_stats(stats, cfg))
+
+    return findings
+
+
+def build_attack_notification(
+    findings: list[AttackFinding],
+    time_from: datetime,
+    time_to: datetime,
+) -> str:
+    """Format confirmed network attack findings for WeCom / Webhook delivery."""
+    type_labels = {
+        "script_scan_probe": "脚本目录/接口扫描探测",
+        "exploit_payload_probe": "漏洞利用载荷 / 扫描器探测",
+        "cc_flood": "单 IP 高频 CC 洪泛",
+        "api_bruteforce": "敏感接口高频爆破",
+    }
+
+    def _fmt(dt: datetime) -> str:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    top_sev = "P0" if any(f.severity == "P0" for f in findings) else "P1"
+    lines = [
+        f"## 🛡️ LogMind 疑似网络攻击告警 ({top_sev})",
+        f"**检测窗口**: {_fmt(time_from)} ~ {_fmt(time_to)} (北京时间)",
+        f"**命中异常源**: {len(findings)} 条（已排除业务 400 参数校验）",
+        "",
+        "---",
+    ]
+
+    for idx, f in enumerate(findings[:5], start=1):
+        label = type_labels.get(f.attack_type, f.attack_type)
+        impact = (
+            f"🔴 后端已受影响（站点 5xx: {f.backend_5xx} 条）"
+            if f.backend_5xx >= 10
+            else f"🟢 后端暂稳（站点 5xx: {f.backend_5xx} 条）"
+        )
+        lines.extend([
+            f"**{idx}. [{f.severity}] {f.site} — {label}**",
+            f"- **攻击源 IP**: `{f.client_ip}`（请求 {f.request_count} 次，占比 {f.ip_share * 100:.1f}%）",
+            f"- **详情**: {f.summary}",
+            f"- **后端影响**: {impact}",
+        ])
+        if f.sample_requests:
+            lines.append(f"- **探测样例**: `{f.sample_requests[0]}`")
+        if f.sample_user_agents:
+            lines.append(f"- **User-Agent**: `{f.sample_user_agents[0]}`")
+        lines.append("")
+
+    if len(findings) > 5:
+        lines.append(f"> 其余 {len(findings) - 5} 条攻击源已省略，请登录 LogMind 平台查看。")
+
+    lines.extend([
+        "---",
+        "> 建议处置：核实攻击源 IP 归属，在 WAF / Nginx / 安全组侧封禁或开启限流策略。",
+    ])
+    return "\n".join(lines)
