@@ -197,6 +197,15 @@ class Settings(BaseSettings):
     analysis_agent_enabled: bool = True
     analysis_min_notification_priority: str = "P0"
 
+    # ── Tiered Fast Patrol & Two-Phase Flash Alert ──────
+    analysis_fast_patrol_enabled: bool = True
+    analysis_fast_patrol_interval_seconds: int = 60
+    analysis_fast_patrol_min_weight: int = 8
+    analysis_fast_patrol_window_minutes: int = 2
+    analysis_flash_alert_enabled: bool = True
+    analysis_flash_alert_core_only: bool = True
+    analysis_flash_alert_cooldown_minutes: int = 15
+
     # ── Auto-Discovery ──────────────────────────────────
     auto_discover_enabled: bool = True
     auto_discover_index_prefix: str = "master-"

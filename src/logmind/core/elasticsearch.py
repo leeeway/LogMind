@@ -302,6 +302,70 @@ class KibanaProxyClient:
         self._http = None
 
 
+async def batch_probe_error_counts(
+    client: AsyncElasticsearch | KibanaProxyClient,
+    probes: list[tuple[str, dict[str, Any]]],
+    *,
+    max_concurrency: int = 8,
+) -> list[int]:
+    """
+    Execute lightweight ``size=0`` error-count probes for multiple indices.
+
+    - Direct ``AsyncElasticsearch``: packs all probes into a single ``_msearch``
+      HTTP request (eliminates per-service round-trip latency).
+    - ``KibanaProxyClient``: runs bounded parallel ``size=0`` probes over the
+      shared HTTP keep-alive pool.
+
+    Returns a list of hit counts aligned 1:1 with ``probes`` (0 on error/missing index).
+    """
+    if not probes:
+        return []
+
+    if isinstance(client, KibanaProxyClient):
+        import asyncio
+
+        sem = asyncio.Semaphore(max_concurrency)
+
+        async def _probe_one(index_pattern: str, query_body: dict[str, Any]) -> int:
+            async with sem:
+                try:
+                    res = await client.search(
+                        index=index_pattern,
+                        body=query_body,
+                        ignore_unavailable=True,
+                    )
+                    total = res.get("hits", {}).get("total", 0)
+                    return int(total.get("value", 0) if isinstance(total, dict) else total)
+                except Exception as e:
+                    logger.debug("fast_probe_kibana_error", index=index_pattern, error=str(e))
+                    return 0
+
+        return list(await asyncio.gather(*(_probe_one(idx, body) for idx, body in probes)))
+
+    # Direct ES: single _msearch round trip
+    searches: list[dict[str, Any]] = []
+    for index_pattern, query_body in probes:
+        searches.append({"index": index_pattern, "ignore_unavailable": True})
+        searches.append(query_body)
+
+    try:
+        resp = await client.msearch(searches=searches)
+        responses = resp.get("responses", [])
+        counts: list[int] = []
+        for item in responses:
+            if not isinstance(item, dict) or "error" in item:
+                counts.append(0)
+                continue
+            total = item.get("hits", {}).get("total", 0)
+            counts.append(int(total.get("value", 0) if isinstance(total, dict) else total))
+        while len(counts) < len(probes):
+            counts.append(0)
+        return counts[: len(probes)]
+    except Exception as e:
+        logger.warning("fast_probe_msearch_failed", count=len(probes), error=str(e))
+        return [0] * len(probes)
+
+
 # ── Client Creation Helpers ──────────────────────────────
 
 def _create_es_client() -> AsyncElasticsearch:

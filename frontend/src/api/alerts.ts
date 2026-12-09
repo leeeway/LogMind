@@ -16,6 +16,11 @@ export const alertsApi = {
   batchResolveAlerts: (alertIds: string[]) =>
     client.post('/alerts/history/batch-resolve', { alert_ids: alertIds }),
 
+  submitFeedback: (
+    alertId: string,
+    data: { feedback_type: 'confirmed' | 'false_positive' | 'resolved'; noise_pattern?: string; reason?: string },
+  ) => client.post(`/alerts/history/${alertId}/feedback`, data),
+
   listRules: () =>
     client.get('/alerts/rules'),
 
