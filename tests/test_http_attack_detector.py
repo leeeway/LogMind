@@ -86,7 +86,7 @@ def test_explicit_exploit_payload_and_scanner_ua_detection():
         total_requests=25,
         site_total_requests=4000,
         site_5xx_count=15,
-        exploit_hits=12,
+        exploit_hits=24,
         unique_probe_paths=8,
         sample_requests=["[400] GET /../../etc/passwd HTTP/1.1"],
         sample_user_agents=["nuclei - Open-source project"],
@@ -240,3 +240,28 @@ def test_cdn_back_to_origin_node_is_not_flagged_as_cc_flood():
         sample_user_agents=["Mozilla/5.0 (Windows NT 10.0; Win64; x64)"],
     )
     assert evaluate_client_ip_stats(stats, AttackConfig()) == []
+
+
+def test_ignored_sites_and_cdn_game_downloads_do_not_alert():
+    """Catch-all '_' site and normal CDN game-client asset downloads must not alert."""
+    catch_all = ClientIPStats(
+        site="_",
+        client_ip="198.51.100.88",
+        total_requests=100,
+        site_total_requests=120,
+        exploit_hits=50,
+    )
+    assert evaluate_client_ip_stats(catch_all, AttackConfig()) == []
+
+    cdn_dl = ClientIPStats(
+        site="assets.cdn.example.com",
+        client_ip="198.51.100.99",
+        total_requests=3200,
+        site_total_requests=4000,
+        site_5xx_count=0,
+        sample_requests=[
+            "[200] GET /download/game/data/char/stand3.gbits HTTP/1.1",
+            "[200] GET /download/game/data/item/icon.tga HTTP/1.1",
+        ],
+    )
+    assert evaluate_client_ip_stats(cdn_dl, AttackConfig()) == []

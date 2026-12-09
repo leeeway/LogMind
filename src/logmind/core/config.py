@@ -89,6 +89,15 @@ class Settings(BaseSettings):
     wechat_webhook_url: str = ""
     wechat_enabled: bool = False
 
+    # ── OIDC SSO ─────────────────────────────────────────
+    oidc_enabled: bool = False
+    oidc_issuer: str = ""              # https://mdm.gydev.cn
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""
+    oidc_redirect_uri: str = ""        # https://logmind.gydev.cn/api/v1/auth/oidc/callback
+    oidc_scopes: str = "openid email profile"
+    oidc_auto_register: bool = True    # Auto-create user on first OIDC login
+
     # ── Global Nginx / Ingress Access Patrol ─────────────
     # This patrol is intentionally independent from the business_line table.
     http_access_patrol_enabled: bool = False
@@ -152,7 +161,7 @@ class Settings(BaseSettings):
     http_access_attack_detection_enabled: bool = True
     http_access_attack_min_probe_hits: int = 30
     http_access_attack_min_unique_paths: int = 10
-    http_access_attack_min_exploit_hits: int = 5
+    http_access_attack_min_exploit_hits: int = 20
     http_access_attack_cc_ip_min_requests: int = 1500
     http_access_attack_cc_ip_share_threshold: float = 0.25
     http_access_attack_bruteforce_min_hits: int = 100
@@ -178,6 +187,7 @@ class Settings(BaseSettings):
     # HMAC-SHA256 secret for /api/v1/changes/webhook/{tenant_id}.
     # Production rejects unsigned CI webhook requests when this is empty.
     ci_webhook_secret: str = ""
+
 
     # ── MinIO ────────────────────────────────────────────
     minio_endpoint: str = "localhost:9000"
