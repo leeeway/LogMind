@@ -787,8 +787,4 @@ def build_attack_notification(
     if len(findings) > 5:
         lines.append(f"> 其余 {len(findings) - 5} 条攻击源已省略，请登录 LogMind 平台查看。")
 
-    lines.extend([
-        "---",
-        "> 建议处置：核实攻击源 IP 归属，在 WAF / Nginx / 安全组侧封禁或开启限流策略。",
-    ])
-    return "\n".join(lines)
+    return "\n".join(lines).rstrip()
