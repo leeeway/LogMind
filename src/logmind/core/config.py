@@ -202,7 +202,7 @@ class Settings(BaseSettings):
     analysis_fast_patrol_interval_seconds: int = 60
     analysis_fast_patrol_min_weight: int = 8
     analysis_fast_patrol_window_minutes: int = 2
-    analysis_flash_alert_enabled: bool = True
+    analysis_flash_alert_enabled: bool = False
     analysis_flash_alert_core_only: bool = True
     analysis_flash_alert_cooldown_minutes: int = 15
 
