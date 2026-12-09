@@ -54,11 +54,29 @@ _SENSITIVE_API_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Static asset extensions excluded from script directory/API probe counting
-# (missing CDN images/fonts/JS/CSS 404s are normal user traffic, not scanning)
+# Static asset / game-resource extensions excluded from probe & CC-flood noise
+# (missing CDN images/fonts/JS/CSS 404s and micro-client game asset downloads
+# are normal user traffic, not attacks)
 _STATIC_ASSET_EXT_RE = re.compile(
     r"\.(?:jpg|jpeg|png|gif|webp|bmp|ico|svg|avif|css|js|mjs|map|"
-    r"woff|woff2|ttf|eot|otf|mp4|mp3|wav|webm|pdf|swf)$",
+    r"woff|woff2|ttf|eot|otf|mp4|mp3|wav|webm|pdf|swf|"
+    r"gbits|tga|pak|bundle|unity3d|asset|res|bin|dat|zip|rar|7z|gz|exe|apk|ipa|plist)$",
+    re.IGNORECASE,
+)
+
+# Catch-all / non-site server_name values (direct-IP internet background scanners)
+_IGNORED_SITES = frozenset({"_", "localhost", "default", "default_server", "-"})
+
+# Pure CDN / static asset host patterns (high-volume single-client downloads are normal
+# unless backend 5xx is impacted)
+_STATIC_HOST_RE = re.compile(
+    r"(?:^|\.)(?:cdn|static|img|images|res|assets|dl|patch)\.",
+    re.IGNORECASE,
+)
+
+# Static download path prefixes (e.g. game micro-client resource downloads)
+_STATIC_DOWNLOAD_PATH_RE = re.compile(
+    r"^/(?:download|downloads|assets|static|res|resources|patch|update)/",
     re.IGNORECASE,
 )
 
@@ -110,11 +128,30 @@ def is_private_or_internal_ip(ip_str: str) -> bool:
         return False
 
 
+def is_ignored_site(site: str) -> bool:
+    """Return True for catch-all/placeholder or raw-IP server_name values."""
+    s = (site or "").strip().lower()
+    if not s or s in _IGNORED_SITES:
+        return True
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
+
+
+def is_static_or_cdn_host(site: str) -> bool:
+    """Return True if the hostname is a CDN/static/resource distribution domain."""
+    return bool(_STATIC_HOST_RE.search((site or "").strip().lower()))
+
+
 def is_static_asset_request(request_line: str) -> bool:
-    """Return True if the HTTP request targets a static media/asset file."""
+    """Return True if the HTTP request targets a static media/asset/download file."""
     _, uri = extract_uri_from_request(request_line)
     path = normalize_probe_path(uri)
-    return bool(path and _STATIC_ASSET_EXT_RE.search(path))
+    if not path:
+        return False
+    return bool(_STATIC_ASSET_EXT_RE.search(path) or _STATIC_DOWNLOAD_PATH_RE.search(path))
 
 
 def extract_uri_from_request(request_line: str) -> tuple[str, str]:
@@ -157,7 +194,7 @@ class AttackConfig:
 
     min_probe_hits: int = 30
     min_unique_paths: int = 10
-    min_exploit_hits: int = 5
+    min_exploit_hits: int = 20
     cc_ip_min_requests: int = 1500
     cc_ip_share_threshold: float = 0.25
     bruteforce_min_hits: int = 100
@@ -226,6 +263,8 @@ def evaluate_client_ip_stats(
     - Every rule requires multiple probes / sustained volume before alerting.
     """
     cfg = cfg or AttackConfig()
+    if is_ignored_site(stats.site):
+        return []
     if cfg.ignore_private_ips and is_private_or_internal_ip(stats.client_ip):
         return []
     # CDN back-to-origin / WAF / shared reverse-proxy nodes fan-in traffic from
@@ -289,10 +328,19 @@ def evaluate_client_ip_stats(
             )
         )
 
-    # 3. Single-IP CC flood (high volume + dominant share, or massive 429/403 rejections)
+    # 3. Single-IP CC flood (high volume + dominant share; skip normal CDN/game-asset
+    # downloads when backend is healthy with low 5xx)
+    is_static_download_traffic = is_static_or_cdn_host(stats.site) or (
+        bool(stats.sample_requests)
+        and all(
+            is_static_asset_request(r.split("] ", 1)[-1])
+            for r in stats.sample_requests[:5]
+        )
+    )
     if (
         stats.total_requests >= cfg.cc_ip_min_requests
         and ip_share >= cfg.cc_ip_share_threshold
+        and (not is_static_download_traffic or stats.site_5xx_count >= 10)
     ):
         sev = "P0" if (stats.site_5xx_count >= 10 or stats.total_requests >= cfg.cc_ip_min_requests * 2) else "P1"
         findings.append(
@@ -479,7 +527,7 @@ async def detect_attacks_from_es(
     site_buckets = resp.get("aggregations", {}).get("by_site", {}).get("buckets", [])
     for site_b in site_buckets:
         site = str(site_b.get("key") or "").strip().lower()
-        if not site:
+        if is_ignored_site(site):
             continue
         if allowed_suffixes and not any(
             site == s or site.endswith(f".{s}") for s in allowed_suffixes
