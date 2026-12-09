@@ -549,6 +549,7 @@ def _build_flash_alert(
     trigger_labels = {
         "concrete_exception": "明确系统异常栈/故障信号",
         "z_score": "错误量突发飙升 (Z-Score)",
+        "volume": "错误量突发飙升 (Volume/Z-Score)",
         "threshold": "超过绝对错误阈值",
     }
     trigger_desc = trigger_labels.get(trigger, trigger or "异常触发")

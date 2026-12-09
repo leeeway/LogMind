@@ -67,7 +67,8 @@ async def _fast_patrol_core_services() -> dict:
     try:
         broker_redis = get_celery_broker_redis_client()
         queue_len = await broker_redis.llen("alert")
-        max_depth = getattr(settings, "patrol_max_queue_depth", 50)
+        # Core services get 3x backpressure headroom over ordinary patrol cycles
+        max_depth = getattr(settings, "patrol_max_queue_depth", 50) * 3
         if queue_len >= max_depth:
             logger.warning("fast_patrol_skipped_queue_backlog", queue_length=queue_len, max_depth=max_depth)
             return {"probed": 0, "dispatched": 0, "skipped_backlog": True}
@@ -726,10 +727,14 @@ async def _maybe_send_flash_alert(
 
     from logmind.domain.alert.channels.webhook import notify_flash_alert
 
+    effective_errors = max(
+        int(getattr(anomaly, "current_errors", 0) or 0),
+        int(getattr(anomaly, "concrete_faults", 0) or 0),
+    )
     sent = await notify_flash_alert(
         business_line=biz.name,
         level=getattr(anomaly, "level", "warning") or "warning",
-        current_errors=int(getattr(anomaly, "current_errors", 0) or 0),
+        current_errors=effective_errors,
         baseline_mean=float(getattr(anomaly, "baseline_mean", 0.0) or 0.0),
         trigger=getattr(anomaly, "trigger", "") or "",
         detail=getattr(anomaly, "detail", "") or "",
