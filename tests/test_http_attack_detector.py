@@ -112,7 +112,7 @@ def test_single_ip_cc_flood_and_notification_formatting():
     msg = build_attack_notification(findings, now, now)
     assert "疑似网络攻击告警" in msg
     assert "203.0.113.50" in msg
-    assert "已排除业务 400" in msg
+    assert "已排除业务 400" not in msg
 
 
 def test_private_and_internal_ips_are_excluded():

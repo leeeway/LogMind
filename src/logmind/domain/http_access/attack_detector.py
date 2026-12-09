@@ -269,7 +269,7 @@ def evaluate_client_ip_stats(
                 backend_5xx=stats.site_5xx_count,
                 summary=(
                     f"来源 IP {stats.client_ip} 短时间内连续探测 {stats.unique_probe_paths} 个不同接口/路径"
-                    f"（404: {stats.status_404_count}, 403: {stats.status_403_count}，已排除正常 400）"
+                    f"（404: {stats.status_404_count}, 403: {stats.status_403_count}）"
                 ),
                 sample_requests=stats.sample_requests[:5],
                 sample_user_agents=stats.sample_user_agents[:2],
@@ -320,7 +320,7 @@ def evaluate_client_ip_stats(
                 backend_5xx=stats.site_5xx_count,
                 summary=(
                     f"来源 IP {stats.client_ip} 高频撞库/爆破敏感接口 {stats.sensitive_post_rejects} 次"
-                    f"（401/403/429，已排除业务 400 参数校验）"
+                    f"（401/403/429）"
                 ),
                 sample_requests=stats.sample_requests[:5],
                 sample_user_agents=stats.sample_user_agents[:2],
@@ -616,7 +616,7 @@ def build_attack_notification(
     lines = [
         f"## 🛡️ LogMind 疑似网络攻击告警 ({top_sev})",
         f"**检测窗口**: {_fmt(time_from)} ~ {_fmt(time_to)} (北京时间)",
-        f"**命中异常源**: {len(findings)} 条（已排除业务 400 参数校验）",
+        f"**命中异常源**: {len(findings)} 条",
         "",
         "---",
     ]
