@@ -530,3 +530,78 @@ async def notify_predictive_alert(
         detail=detail,
     )
     return await send_webhook_notification(content, webhook_url=webhook_url)
+
+
+def _build_flash_alert(
+    business_line: str,
+    level: str,
+    current_errors: int,
+    baseline_mean: float,
+    trigger: str,
+    detail: str,
+    task_id: str,
+    time_from: datetime | None = None,
+    time_to: datetime | None = None,
+    sample_message: str = "",
+) -> str:
+    """Template: Phase-1 Instant Flash Alert sent immediately before async AI analysis finishes."""
+    emoji = "🔴" if level.lower() == "critical" else "🟡"
+    trigger_labels = {
+        "concrete_exception": "明确系统异常栈/故障信号",
+        "z_score": "错误量突发飙升 (Z-Score)",
+        "threshold": "超过绝对错误阈值",
+    }
+    trigger_desc = trigger_labels.get(trigger, trigger or "异常触发")
+    time_range = _format_time_range(time_from, time_to)
+
+    lines = [
+        f"## ⚡ {emoji} LogMind 秒级异常快报（AI 诊断中）",
+        "",
+        f"**业务线**: {business_line}",
+        f"**触发级别**: {level.upper()} | **异常数**: {current_errors} 条（基线均值 {baseline_mean:.1f}）",
+        f"**触发原因**: {trigger_desc}",
+        f"**时间窗口**: {time_range}",
+    ]
+    if detail:
+        lines.append(f"**检测摘要**: {detail[:240]}")
+    if sample_message:
+        clean = _localize_inline_timestamps(sample_message.replace("\n", " ").strip())
+        if len(clean) > 280:
+            clean = clean[:280] + "..."
+        lines.extend(["", "**首条异常线索**:", f"- `{clean}`"])
+
+    lines.extend([
+        "",
+        "---",
+        f"> 🤖 AI 深度根因分析正在后台执行中，完成后将自动追加完整报告（任务ID: `{task_id[:8]}...`）。",
+    ])
+    return "\n".join(lines)
+
+
+async def notify_flash_alert(
+    business_line: str,
+    level: str,
+    current_errors: int,
+    baseline_mean: float,
+    trigger: str,
+    detail: str,
+    task_id: str,
+    time_from: datetime | None = None,
+    time_to: datetime | None = None,
+    sample_message: str = "",
+    webhook_url: str | None = None,
+) -> bool:
+    """Send Phase-1 instant flash alert immediately upon anomaly detection."""
+    content = _build_flash_alert(
+        business_line=business_line,
+        level=level,
+        current_errors=current_errors,
+        baseline_mean=baseline_mean,
+        trigger=trigger,
+        detail=detail,
+        task_id=task_id,
+        time_from=time_from,
+        time_to=time_to,
+        sample_message=sample_message,
+    )
+    return await send_webhook_notification(content, webhook_url=webhook_url)

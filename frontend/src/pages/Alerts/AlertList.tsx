@@ -64,6 +64,8 @@ const AlertList: React.FC = () => {
   // Rule create modal
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [ruleForm] = Form.useForm();
+  const [noiseModalAlert, setNoiseModalAlert] = useState<any>(null);
+  const [noiseForm] = Form.useForm();
 
   // Stats
   const allAlerts = alerts;
@@ -108,6 +110,28 @@ const AlertList: React.FC = () => {
   const handleResolve = async (id: string) => {
     try { await alertsApi.resolveAlert(id); message.success('已解决'); fetchAlerts(); }
     catch { message.error('解决失败'); }
+  };
+
+  const handleOpenFalsePositive = (alertRecord: any) => {
+    setNoiseModalAlert(alertRecord);
+    noiseForm.setFieldsValue({ noise_pattern: '', reason: '' });
+  };
+
+  const handleSubmitFalsePositive = async (values: { noise_pattern?: string; reason?: string }) => {
+    if (!noiseModalAlert) return;
+    try {
+      const { data } = await alertsApi.submitFeedback(noiseModalAlert.id, {
+        feedback_type: 'false_positive',
+        noise_pattern: values.noise_pattern?.trim() || undefined,
+        reason: values.reason?.trim() || '',
+      });
+      message.success(data?.message || '已标记误报');
+      setNoiseModalAlert(null);
+      noiseForm.resetFields();
+      fetchAlerts();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '提交反馈失败');
+    }
   };
 
   const handleBatchAck = async () => {
@@ -214,6 +238,9 @@ const AlertList: React.FC = () => {
             <Popconfirm title="标记为已解决？" onConfirm={() => handleResolve(r.id)} okText="确认" cancelText="取消">
               <Button size="small" type="primary" icon={<CheckCircleOutlined />}>解决</Button>
             </Popconfirm>
+          )}
+          {r.status !== 'resolved' && (
+            <Button size="small" onClick={() => handleOpenFalsePositive(r)}>误报</Button>
           )}
         </Space>
       ),
@@ -517,6 +544,11 @@ const AlertList: React.FC = () => {
                   解决
                 </Button>
               )}
+              {detailAlert.status !== 'resolved' && (
+                <Button onClick={() => handleOpenFalsePositive(detailAlert)}>
+                  误报 / 加噪音
+                </Button>
+              )}
               {detailAlert.analysis_task_id && (
                 <Button type="link" onClick={() => setDrawerOpen(false)}>
                   查看关联分析 →
@@ -526,6 +558,30 @@ const AlertList: React.FC = () => {
           </div>
         )}
       </Drawer>
+
+      {/* False Positive / Add Noise Modal */}
+      <Modal
+        title="标记误报 / 一键加噪音规则"
+        open={Boolean(noiseModalAlert)}
+        onCancel={() => { setNoiseModalAlert(null); noiseForm.resetFields(); }}
+        footer={null}
+        destroyOnClose
+      >
+        <Form form={noiseForm} layout="vertical" onFinish={handleSubmitFalsePositive}>
+          <Form.Item
+            name="noise_pattern"
+            label="噪音关键字（可选，填入后自动加入该业务线屏蔽规则，后续 0 Token 拦截）"
+          >
+            <Input placeholder="例如：第三方接口下线 / 已知预期业务提示片段" />
+          </Form.Item>
+          <Form.Item name="reason" label="备注原因（可选）">
+            <Input placeholder="例如：预期内的业务校验，不影响用户" />
+          </Form.Item>
+          <Form.Item style={{ marginBottom: 0 }}>
+            <Button type="primary" htmlType="submit" block>确认标记误报</Button>
+          </Form.Item>
+        </Form>
+      </Modal>
 
       {/* Rule Create Modal */}
       <Modal title="创建告警规则" open={ruleModalOpen} onCancel={() => setRuleModalOpen(false)} footer={null} destroyOnClose>

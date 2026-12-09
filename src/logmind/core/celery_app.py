@@ -64,6 +64,12 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(minute=f"*/{settings.effective_patrol_interval_minutes}"),
         "options": {"queue": "alert"},
     },
+    # Fast-tier patrol for core services — batched _msearch probe every 60s
+    "fast-patrol-core-services": {
+        "task": "logmind.domain.alert.tasks.fast_patrol_core_services",
+        "schedule": float(max(settings.analysis_fast_patrol_interval_seconds, 15)),
+        "options": {"queue": "alert"},
+    },
     # Global Nginx/Ingress patrol. The task itself is a no-op until enabled.
     "scheduled-http-access-patrol": {
         "task": "logmind.domain.http_access.tasks.scheduled_http_access_patrol",

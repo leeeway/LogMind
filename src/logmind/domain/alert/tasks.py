@@ -24,6 +24,137 @@ from logmind.core.logging import get_logger
 logger = get_logger(__name__)
 
 
+@celery_app.task(name="logmind.domain.alert.tasks.fast_patrol_core_services")
+def fast_patrol_core_services():
+    """
+    Fast-tier patrol for core services (runs every ~60s via Celery Beat).
+
+    Batches lightweight error-count probes per data source via ES `_msearch`
+    (or parallel keep-alive probes for Kibana Proxy) and only dispatches
+    `patrol_single_business_line` for core services that actually have errors
+    in the latest window.
+    """
+    from logmind.core.config import get_settings
+
+    if not getattr(get_settings(), "analysis_fast_patrol_enabled", True):
+        return
+    run_async(_fast_patrol_core_services())
+
+
+async def _fast_patrol_core_services() -> dict:
+    """Batched fast probe for core business lines grouped by data_source_id."""
+    from collections import defaultdict
+
+    from sqlalchemy import or_, select
+
+    from logmind.core.config import get_settings
+    from logmind.core.database import get_db_context
+    from logmind.core.elasticsearch import (
+        batch_probe_error_counts,
+        close_celery_es_client,
+        get_log_client,
+    )
+    from logmind.core.redis import get_celery_broker_redis_client, get_redis_client
+    from logmind.domain.log.service import build_base_severity_filter
+    from logmind.domain.tenant.models import BusinessLine
+
+    settings = get_settings()
+    min_weight = int(getattr(settings, "analysis_fast_patrol_min_weight", 8))
+    window_minutes = max(int(getattr(settings, "analysis_fast_patrol_window_minutes", 2)), 1)
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(minutes=window_minutes)
+
+    try:
+        broker_redis = get_celery_broker_redis_client()
+        queue_len = await broker_redis.llen("alert")
+        max_depth = getattr(settings, "patrol_max_queue_depth", 50)
+        if queue_len >= max_depth:
+            logger.warning("fast_patrol_skipped_queue_backlog", queue_length=queue_len, max_depth=max_depth)
+            return {"probed": 0, "dispatched": 0, "skipped_backlog": True}
+    except Exception:
+        pass
+
+    async with get_db_context() as session:
+        stmt = select(BusinessLine).where(
+            BusinessLine.is_active == True,  # noqa: E712
+            or_(
+                BusinessLine.is_core_path == True,  # noqa: E712
+                BusinessLine.business_weight >= min_weight,
+            ),
+        )
+        core_lines = list((await session.execute(stmt)).scalars().all())
+
+    if not core_lines:
+        return {"probed": 0, "dispatched": 0}
+
+    grouped: dict[str | None, list] = defaultdict(list)
+    for biz in core_lines:
+        if biz.es_index_pattern:
+            grouped[getattr(biz, "data_source_id", None)].append(biz)
+
+    redis_client = get_redis_client()
+    probed = 0
+    dispatched = 0
+    ttl = getattr(settings, "patrol_inflight_ttl_seconds", 600)
+
+    try:
+        for ds_id, biz_group in grouped.items():
+            client = await get_log_client(ds_id)
+            probes: list[tuple[str, dict]] = []
+            for biz in biz_group:
+                sev_filter = build_base_severity_filter(
+                    biz.severity_threshold or "error",
+                    language=getattr(biz, "language", None),
+                )
+                query_body = {
+                    "size": 0,
+                    "track_total_hits": True,
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {
+                                    "range": {
+                                        "@timestamp": {
+                                            "gte": since.isoformat(),
+                                            "lte": now.isoformat(),
+                                        }
+                                    }
+                                },
+                                sev_filter,
+                            ]
+                        }
+                    },
+                }
+                probes.append((biz.es_index_pattern, query_body))
+
+            counts = await batch_probe_error_counts(client, probes)
+            probed += len(biz_group)
+
+            for biz, err_count in zip(biz_group, counts):
+                if err_count <= 0:
+                    continue
+                inflight_key = f"patrol:inflight:{biz.id}"
+                try:
+                    is_new = await redis_client.set(inflight_key, "1", nx=True, ex=ttl)
+                    if not is_new:
+                        continue
+                except Exception:
+                    pass
+                patrol_single_business_line.delay(biz.id)
+                dispatched += 1
+                logger.info(
+                    "fast_patrol_dispatched",
+                    business_line=biz.name,
+                    recent_errors=err_count,
+                    window_minutes=window_minutes,
+                )
+    finally:
+        await close_celery_es_client()
+
+    logger.info("fast_patrol_cycle_done", probed=probed, dispatched=dispatched)
+    return {"probed": probed, "dispatched": dispatched}
+
+
 @celery_app.task(name="logmind.domain.alert.tasks.scheduled_log_patrol")
 def scheduled_log_patrol():
     """
@@ -295,6 +426,23 @@ async def _patrol_single(business_line_id: str):
                 anomaly_level=anomaly.level,
                 z_score=anomaly.z_score,
             )
+
+            try:
+                await _maybe_send_flash_alert(
+                    biz=biz,
+                    anomaly=anomaly,
+                    task_id=task.id,
+                    since=since,
+                    now=now,
+                    settings=settings,
+                )
+            except Exception as flash_err:
+                logger.warning(
+                    "flash_alert_failed",
+                    business_line=biz.name,
+                    task_id=task.id,
+                    error=str(flash_err),
+                )
             return  # Realtime anomaly handled — skip predictive check
 
         session.add(LogAnalysisTask(
@@ -517,3 +665,85 @@ async def _fire_predictive_alert(biz, prediction, now, session):
         alert_id=alert_record.id,
         notify_status=notify_res["status"],
     )
+
+
+async def _maybe_send_flash_alert(
+    biz,
+    anomaly,
+    task_id: str,
+    since: datetime,
+    now: datetime,
+    settings,
+) -> bool:
+    """
+    Phase-1 Instant Flash Alert:
+    When a high-confidence anomaly is detected on an AI-enabled service, send a
+    fast alert immediately (0s LLM wait) with per-service Redis cooldown, while
+    Phase-2 AI root-cause analysis runs asynchronously in the background.
+    """
+    if not getattr(settings, "analysis_flash_alert_enabled", True):
+        return False
+    if not getattr(biz, "ai_enabled", True):
+        return False
+
+    is_core = bool(getattr(biz, "is_core_path", False)) or (
+        int(getattr(biz, "business_weight", 5) or 5)
+        >= int(getattr(settings, "analysis_fast_patrol_min_weight", 8))
+    )
+    core_only = bool(getattr(settings, "analysis_flash_alert_core_only", True))
+    if core_only and not is_core and getattr(anomaly, "level", "") != "critical":
+        return False
+
+    webhook_url = getattr(biz, "webhook_url", "") or getattr(settings, "wechat_webhook_url", "")
+    if not webhook_url:
+        return False
+
+    cooldown_sec = max(int(getattr(settings, "analysis_flash_alert_cooldown_minutes", 15)), 1) * 60
+    try:
+        from logmind.core.redis import get_redis_client
+
+        redis_client = get_redis_client()
+        acquired = await redis_client.set(f"logmind:flash_alert:{biz.id}", task_id, nx=True, ex=cooldown_sec)
+        if not acquired:
+            return False
+    except Exception:
+        pass
+
+    sample_message = ""
+    evidence_refs = getattr(anomaly, "evidence_refs", None) or []
+    if evidence_refs:
+        try:
+            from logmind.core.elasticsearch import get_log_client
+
+            es = await get_log_client(getattr(biz, "data_source_id", None))
+            ref = evidence_refs[0]
+            resp = await es.mget(docs=[{"_index": ref["index"], "_id": ref["id"]}])
+            docs = resp.get("docs", [])
+            if docs and docs[0].get("found"):
+                sample_message = str((docs[0].get("_source") or {}).get("message", ""))[:300]
+        except Exception:
+            sample_message = ""
+
+    from logmind.domain.alert.channels.webhook import notify_flash_alert
+
+    sent = await notify_flash_alert(
+        business_line=biz.name,
+        level=getattr(anomaly, "level", "warning") or "warning",
+        current_errors=int(getattr(anomaly, "current_errors", 0) or 0),
+        baseline_mean=float(getattr(anomaly, "baseline_mean", 0.0) or 0.0),
+        trigger=getattr(anomaly, "trigger", "") or "",
+        detail=getattr(anomaly, "detail", "") or "",
+        task_id=task_id,
+        time_from=since,
+        time_to=now,
+        sample_message=sample_message,
+        webhook_url=webhook_url,
+    )
+    logger.info(
+        "flash_alert_sent",
+        business_line=biz.name,
+        task_id=task_id,
+        sent=sent,
+        level=getattr(anomaly, "level", ""),
+    )
+    return sent
