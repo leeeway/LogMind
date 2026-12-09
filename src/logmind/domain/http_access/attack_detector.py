@@ -128,6 +128,37 @@ def is_private_or_internal_ip(ip_str: str) -> bool:
         return False
 
 
+def is_allowlisted_ip(ip_str: str, allowlist: tuple[str, ...] | list[str]) -> bool:
+    """Return True if ``ip_str`` matches any trusted exact IP or CIDR in ``allowlist``."""
+    if not allowlist:
+        return False
+    raw = (ip_str or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw in allowlist
+    for entry in allowlist:
+        token = (entry or "").strip()
+        if not token:
+            continue
+        if "/" in token:
+            try:
+                if addr in ipaddress.ip_network(token, strict=False):
+                    return True
+            except ValueError:
+                continue
+        else:
+            try:
+                if addr == ipaddress.ip_address(token):
+                    return True
+            except ValueError:
+                if raw == token:
+                    return True
+    return False
+
+
 def is_ignored_site(site: str) -> bool:
     """Return True for catch-all/placeholder or raw-IP server_name values."""
     s = (site or "").strip().lower()
@@ -200,6 +231,7 @@ class AttackConfig:
     bruteforce_min_hits: int = 100
     cooldown_minutes: int = 30
     ignore_private_ips: bool = True
+    allowlist_ips: tuple[str, ...] = ()
     cdn_proxy_min_client_ips: int = 5
     cdn_proxy_min_user_agents: int = 15
 
@@ -266,6 +298,8 @@ def evaluate_client_ip_stats(
     if is_ignored_site(stats.site):
         return []
     if cfg.ignore_private_ips and is_private_or_internal_ip(stats.client_ip):
+        return []
+    if is_allowlisted_ip(stats.client_ip, cfg.allowlist_ips):
         return []
     # CDN back-to-origin / WAF / shared reverse-proxy nodes fan-in traffic from
     # many distinct real client_ips or dozens of distinct User-Agents — never
@@ -551,6 +585,8 @@ async def detect_attacks_from_es(
             if not client_ip:
                 continue
             if cfg.ignore_private_ips and is_private_or_internal_ip(client_ip):
+                continue
+            if is_allowlisted_ip(client_ip, cfg.allowlist_ips):
                 continue
 
             sample_hits = (
