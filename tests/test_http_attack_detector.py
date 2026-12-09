@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
+
+import pytest
 
 from logmind.domain.http_access.attack_detector import (
     AttackConfig,
     ClientIPStats,
     build_attack_notification,
+    detect_attacks_from_es,
     evaluate_client_ip_stats,
     is_exploit_or_scanner_request,
+    is_private_or_internal_ip,
+    is_static_asset_request,
 )
 
 
@@ -107,3 +113,115 @@ def test_single_ip_cc_flood_and_notification_formatting():
     assert "疑似网络攻击告警" in msg
     assert "203.0.113.50" in msg
     assert "已排除业务 400" in msg
+
+
+def test_private_and_internal_ips_are_excluded():
+    """RFC1918 private/loopback IPs (CI runners, office LAN, internal nodes) must not alert."""
+    assert is_private_or_internal_ip("10.0.0.101") is True
+    assert is_private_or_internal_ip("192.168.1.94") is True
+    assert is_private_or_internal_ip("172.16.0.5") is True
+    assert is_private_or_internal_ip("127.0.0.1") is True
+    assert is_private_or_internal_ip("203.0.113.10") is False
+
+    stats = ClientIPStats(
+        site="git.internal.example.com",
+        client_ip="10.0.0.101",
+        total_requests=3000,
+        site_total_requests=4000,
+        status_404_count=200,
+        unique_probe_paths=50,
+        exploit_hits=100,
+    )
+    assert evaluate_client_ip_stats(stats, AttackConfig()) == []
+
+
+def test_legitimate_git_clone_and_static_assets_not_flagged():
+    """Git HTTP clone (*.git/info/refs) and static asset 404s (.jpg/.png/.js) must not alert."""
+    assert (
+        is_exploit_or_scanner_request(
+            "GET /team/project/my-repo.git/info/refs?service=git-upload-pack HTTP/1.1",
+            "git/2.34.1",
+        )
+        is False
+    )
+    assert is_exploit_or_scanner_request("GET /.git/config HTTP/1.1") is True
+    assert is_static_asset_request("GET /images/items/13070.jpg HTTP/1.1") is True
+    assert is_static_asset_request("GET /static/app.js?v=123 HTTP/1.1") is True
+    assert is_static_asset_request("GET /admin/login.php HTTP/1.1") is False
+
+
+@pytest.mark.asyncio
+async def test_es_double_lock_filters_tokenizer_noise_and_cdn_static_404s():
+    """ES tokenizer false positives and CDN image 404s must produce 0 findings."""
+    mock_es = AsyncMock()
+    mock_es.search.return_value = {
+        "aggregations": {
+            "by_site": {
+                "buckets": [
+                    {
+                        "key": "cdn.example.com",
+                        "doc_count": 2000,
+                        "site_5xx": {"doc_count": 0},
+                        "by_ip": {
+                            "buckets": [
+                                {
+                                    "key": "198.51.100.25",
+                                    "doc_count": 120,
+                                    "status_400": {"doc_count": 0},
+                                    "status_401": {"doc_count": 0},
+                                    "status_403": {"doc_count": 0},
+                                    "status_404": {"doc_count": 110},
+                                    "status_429": {"doc_count": 0},
+                                    "status_5xx": {"doc_count": 0},
+                                    "probe_403_404": {
+                                        "doc_count": 110,
+                                        "unique_requests": {"value": 35},
+                                        "probe_samples": {
+                                            "hits": {
+                                                "hits": [
+                                                    {
+                                                        "_source": {
+                                                            "request": "GET /assets/img/1001.jpg HTTP/1.1",
+                                                            "status": "404",
+                                                            "http_user_agent": "Mozilla/5.0",
+                                                        }
+                                                    },
+                                                    {
+                                                        "_source": {
+                                                            "request": "GET /assets/img/1002.png HTTP/1.1",
+                                                            "status": "404",
+                                                            "http_user_agent": "Mozilla/5.0",
+                                                        }
+                                                    },
+                                                ]
+                                            }
+                                        },
+                                    },
+                                    "exploit_candidates": {
+                                        "doc_count": 90,
+                                        "exploit_samples": {
+                                            "hits": {
+                                                "hits": [
+                                                    {
+                                                        "_source": {
+                                                            "request": "GET /api/info?jsoncallback=jQuery1102 HTTP/1.1",
+                                                            "status": "200",
+                                                            "http_user_agent": "Mozilla/5.0",
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        },
+                                    },
+                                    "samples": {"hits": {"hits": []}},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    findings = await detect_attacks_from_es(mock_es, ["nginx-log-json"], now, now)
+    assert findings == []

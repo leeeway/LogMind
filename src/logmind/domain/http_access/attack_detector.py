@@ -16,6 +16,7 @@ Precision-first L7 attack detection over Nginx / Ingress JSON access logs:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -53,20 +54,67 @@ _SENSITIVE_API_RE = re.compile(
     re.IGNORECASE,
 )
 
-# ES query_string / wildcard terms for pre-filtering exploit candidates quickly
+# Static asset extensions excluded from script directory/API probe counting
+# (missing CDN images/fonts/JS/CSS 404s are normal user traffic, not scanning)
+_STATIC_ASSET_EXT_RE = re.compile(
+    r"\.(?:jpg|jpeg|png|gif|webp|bmp|ico|svg|avif|css|js|mjs|map|"
+    r"woff|woff2|ttf|eot|otf|mp4|mp3|wav|webm|pdf|swf)$",
+    re.IGNORECASE,
+)
+
+# ES pre-filter terms for exploit candidates.
+# NOTE: Never put pure-punctuation terms (like "../") or bare "/.git" here,
+# because ES standard analyzer strips punctuation and matches legitimate
+# "*.git/info/refs" Git clone URLs. Every ES candidate is ALSO verified
+# against Python regex ``is_exploit_or_scanner_request`` before alerting.
 _EXPLOIT_ES_SHOULD: list[dict[str, Any]] = [
-    {"match_phrase": {"request": "../"}},
     {"match_phrase": {"request": "%2e%2e"}},
     {"match_phrase": {"request": "/.env"}},
-    {"match_phrase": {"request": "/.git"}},
+    {"match_phrase": {"request": "/.git/config"}},
+    {"match_phrase": {"request": "/.git/HEAD"}},
     {"match_phrase": {"request": "wp-login.php"}},
+    {"match_phrase": {"request": "xmlrpc.php"}},
     {"match_phrase": {"request": "phpinfo.php"}},
-    {"match_phrase": {"request": "/actuator"}},
+    {"match_phrase": {"request": "phpmyadmin"}},
+    {"match_phrase": {"request": "/actuator/env"}},
+    {"match_phrase": {"request": "/actuator/heapdump"}},
     {"match_phrase": {"request": "/etc/passwd"}},
     {"match_phrase": {"request": "union select"}},
     {"match_phrase": {"request": "jndi:"}},
     {"match_phrase": {"request": "<script"}},
 ]
+
+
+_INTERNAL_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def is_private_or_internal_ip(ip_str: str) -> bool:
+    """Return True if ``ip_str`` is RFC1918 private, loopback, link-local, or CGNAT."""
+    raw = (ip_str or "").strip()
+    if not raw:
+        return True
+    try:
+        addr = ipaddress.ip_address(raw)
+        return any(addr in net for net in _INTERNAL_IP_NETWORKS)
+    except ValueError:
+        return False
+
+
+def is_static_asset_request(request_line: str) -> bool:
+    """Return True if the HTTP request targets a static media/asset file."""
+    _, uri = extract_uri_from_request(request_line)
+    path = normalize_probe_path(uri)
+    return bool(path and _STATIC_ASSET_EXT_RE.search(path))
 
 
 def extract_uri_from_request(request_line: str) -> tuple[str, str]:
@@ -114,6 +162,7 @@ class AttackConfig:
     cc_ip_share_threshold: float = 0.25
     bruteforce_min_hits: int = 100
     cooldown_minutes: int = 30
+    ignore_private_ips: bool = True
 
 
 @dataclass
@@ -173,6 +222,8 @@ def evaluate_client_ip_stats(
     - Every rule requires multiple probes / sustained volume before alerting.
     """
     cfg = cfg or AttackConfig()
+    if cfg.ignore_private_ips and is_private_or_internal_ip(stats.client_ip):
+        return []
     findings: list[AttackFinding] = []
     ip_share = stats.total_requests / max(stats.site_total_requests, 1)
 
@@ -342,7 +393,14 @@ async def detect_attacks_from_es(
                                 "aggs": {
                                     "unique_requests": {
                                         "cardinality": {"field": "request.keyword"}
-                                    }
+                                    },
+                                    "probe_samples": {
+                                        "top_hits": {
+                                            "size": 10,
+                                            "_source": ["request", "status", "http_user_agent"],
+                                            "sort": [{"@timestamp": {"order": "desc"}}],
+                                        }
+                                    },
                                 },
                             },
                             "exploit_candidates": {
@@ -351,7 +409,16 @@ async def detect_attacks_from_es(
                                         "should": _EXPLOIT_ES_SHOULD,
                                         "minimum_should_match": 1,
                                     }
-                                }
+                                },
+                                "aggs": {
+                                    "exploit_samples": {
+                                        "top_hits": {
+                                            "size": 10,
+                                            "_source": ["request", "status", "http_user_agent"],
+                                            "sort": [{"@timestamp": {"order": "desc"}}],
+                                        }
+                                    }
+                                },
                             },
                             "samples": {
                                 "top_hits": {
@@ -391,6 +458,8 @@ async def detect_attacks_from_es(
             client_ip = str(ip_b.get("key") or "").strip()
             if not client_ip:
                 continue
+            if cfg.ignore_private_ips and is_private_or_internal_ip(client_ip):
+                continue
 
             sample_hits = (
                 (ip_b.get("samples") or {}).get("hits", {}).get("hits", [])
@@ -406,36 +475,98 @@ async def detect_attacks_from_es(
                 req_line = str(src.get("request") or "")
                 ua = str(src.get("http_user_agent") or "")
                 st = str(src.get("status") or "")
-                if req_line and req_line not in sample_requests:
+                if req_line and f"[{st}] {req_line[:160]}" not in sample_requests:
                     sample_requests.append(f"[{st}] {req_line[:160]}")
-                if ua and ua not in sample_uas:
+                if ua and ua[:120] not in sample_uas:
                     sample_uas.append(ua[:120])
                 if is_exploit_or_scanner_request(req_line, ua):
                     sample_exploit_hits += 1
                 method, uri = extract_uri_from_request(req_line)
-                if st in {"403", "404"}:
+                if st in {"403", "404"} and not is_static_asset_request(req_line):
                     distinct_sample_paths.add(normalize_probe_path(uri))
                 if method == "POST" and st in {"401", "403", "429"} and is_sensitive_api_path(req_line):
                     sensitive_post_rejects += 1
 
-            es_exploit_count = int((ip_b.get("exploit_candidates") or {}).get("doc_count", 0) or 0)
-            # If sample UAs match scanner tools, count total non-400 or all hits as exploit probes
-            if any(_SCANNER_UA_RE.search(ua) for ua in sample_uas):
-                es_exploit_count = max(es_exploit_count, int(ip_b.get("doc_count", 0) or 0))
-            else:
-                es_exploit_count = max(es_exploit_count, sample_exploit_hits)
-
-            unique_probe_paths = max(
-                int(
-                    ((ip_b.get("probe_403_404") or {}).get("unique_requests") or {}).get("value", 0)
-                    or 0
-                ),
-                len(distinct_sample_paths),
+            # Double-lock verify ES exploit candidates with Python regex so ES tokenizer
+            # noise (e.g. "*.git/info/refs" or normal JSONP) never causes false positives.
+            exploit_bucket = ip_b.get("exploit_candidates") or {}
+            es_exploit_raw = int(exploit_bucket.get("doc_count", 0) or 0)
+            exploit_sample_hits = (
+                (exploit_bucket.get("exploit_samples") or {}).get("hits", {}).get("hits", [])
             )
+            confirmed_exploit_samples = 0
+            confirmed_exploit_reqs: list[str] = []
+            for eh in exploit_sample_hits:
+                esrc = eh.get("_source") or {}
+                ereq = str(esrc.get("request") or "")
+                eua = str(esrc.get("http_user_agent") or "")
+                est = str(esrc.get("status") or "")
+                if is_exploit_or_scanner_request(ereq, eua):
+                    confirmed_exploit_samples += 1
+                    formatted = f"[{est}] {ereq[:160]}"
+                    if formatted not in confirmed_exploit_reqs:
+                        confirmed_exploit_reqs.append(formatted)
+
+            if any(_SCANNER_UA_RE.search(ua) for ua in sample_uas):
+                verified_exploit_hits = max(es_exploit_raw, int(ip_b.get("doc_count", 0) or 0))
+            elif exploit_sample_hits:
+                if confirmed_exploit_samples == 0:
+                    verified_exploit_hits = sample_exploit_hits
+                else:
+                    ratio = confirmed_exploit_samples / len(exploit_sample_hits)
+                    verified_exploit_hits = max(int(round(es_exploit_raw * ratio)), confirmed_exploit_samples)
+            else:
+                verified_exploit_hits = sample_exploit_hits
+
+            # Filter out static asset 404/403s (e.g., CDN missing .jpg/.png/.css/.js)
+            probe_bucket = ip_b.get("probe_403_404") or {}
+            probe_sample_hits = (
+                (probe_bucket.get("probe_samples") or {}).get("hits", {}).get("hits", [])
+            )
+            raw_403 = int((ip_b.get("status_403") or {}).get("doc_count", 0) or 0)
+            raw_404 = int((ip_b.get("status_404") or {}).get("doc_count", 0) or 0)
+            raw_unique_probe = int(
+                (probe_bucket.get("unique_requests") or {}).get("value", 0) or 0
+            )
+            non_static_probe_reqs: list[str] = []
+            if probe_sample_hits:
+                non_static_count = 0
+                for ph in probe_sample_hits:
+                    psrc = ph.get("_source") or {}
+                    preq = str(psrc.get("request") or "")
+                    pst = str(psrc.get("status") or "")
+                    if not is_static_asset_request(preq):
+                        non_static_count += 1
+                        formatted = f"[{pst}] {preq[:160]}"
+                        if formatted not in non_static_probe_reqs:
+                            non_static_probe_reqs.append(formatted)
+                non_static_ratio = non_static_count / len(probe_sample_hits)
+                if non_static_count == 0 or non_static_ratio < 0.2:
+                    effective_403 = 0
+                    effective_404 = 0
+                    unique_probe_paths = 0
+                else:
+                    effective_403 = int(round(raw_403 * non_static_ratio))
+                    effective_404 = int(round(raw_404 * non_static_ratio))
+                    unique_probe_paths = max(
+                        int(round(raw_unique_probe * non_static_ratio)),
+                        len(distinct_sample_paths),
+                    )
+            else:
+                effective_403 = raw_403
+                effective_404 = raw_404
+                unique_probe_paths = max(raw_unique_probe, len(distinct_sample_paths))
+
+            # Prioritize confirmed exploit/probe samples at front of sample_requests
+            prioritized_samples: list[str] = []
+            for r in confirmed_exploit_reqs + non_static_probe_reqs + sample_requests:
+                if r not in prioritized_samples:
+                    prioritized_samples.append(r)
+
             # Extrapolate sensitive POST rejects conservatively when sample confirms sensitive path
             auth_rejects = (
                 int((ip_b.get("status_401") or {}).get("doc_count", 0) or 0)
-                + int((ip_b.get("status_403") or {}).get("doc_count", 0) or 0)
+                + raw_403
                 + int((ip_b.get("status_429") or {}).get("doc_count", 0) or 0)
             )
             effective_bruteforce = auth_rejects if sensitive_post_rejects >= 2 else 0
@@ -448,14 +579,14 @@ async def detect_attacks_from_es(
                 site_5xx_count=site_5xx,
                 status_400_count=int((ip_b.get("status_400") or {}).get("doc_count", 0) or 0),
                 status_401_count=int((ip_b.get("status_401") or {}).get("doc_count", 0) or 0),
-                status_403_count=int((ip_b.get("status_403") or {}).get("doc_count", 0) or 0),
-                status_404_count=int((ip_b.get("status_404") or {}).get("doc_count", 0) or 0),
+                status_403_count=effective_403,
+                status_404_count=effective_404,
                 status_429_count=int((ip_b.get("status_429") or {}).get("doc_count", 0) or 0),
                 status_5xx_count=int((ip_b.get("status_5xx") or {}).get("doc_count", 0) or 0),
                 unique_probe_paths=unique_probe_paths,
-                exploit_hits=es_exploit_count,
+                exploit_hits=verified_exploit_hits,
                 sensitive_post_rejects=effective_bruteforce,
-                sample_requests=sample_requests,
+                sample_requests=prioritized_samples,
                 sample_user_agents=sample_uas,
             )
             findings.extend(evaluate_client_ip_stats(stats, cfg))
