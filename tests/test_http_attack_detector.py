@@ -225,3 +225,18 @@ async def test_es_double_lock_filters_tokenizer_noise_and_cdn_static_404s():
     now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
     findings = await detect_attacks_from_es(mock_es, ["nginx-log-json"], now, now)
     assert findings == []
+
+
+def test_cdn_back_to_origin_node_is_not_flagged_as_cc_flood():
+    """A CDN/proxy egress IP aggregating many real client_ips / UAs must not alert as CC."""
+    stats = ClientIPStats(
+        site="forum.example.com",
+        client_ip="198.51.100.119",
+        total_requests=3500,
+        site_total_requests=12000,
+        unique_client_ips=1800,
+        unique_user_agents=65,
+        sample_requests=["[200] GET /forum HTTP/1.1"],
+        sample_user_agents=["Mozilla/5.0 (Windows NT 10.0; Win64; x64)"],
+    )
+    assert evaluate_client_ip_stats(stats, AttackConfig()) == []

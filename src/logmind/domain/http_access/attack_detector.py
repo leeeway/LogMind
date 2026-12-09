@@ -163,6 +163,8 @@ class AttackConfig:
     bruteforce_min_hits: int = 100
     cooldown_minutes: int = 30
     ignore_private_ips: bool = True
+    cdn_proxy_min_client_ips: int = 5
+    cdn_proxy_min_user_agents: int = 15
 
 
 @dataclass
@@ -183,6 +185,8 @@ class ClientIPStats:
     unique_probe_paths: int = 0
     exploit_hits: int = 0
     sensitive_post_rejects: int = 0
+    unique_client_ips: int = 0
+    unique_user_agents: int = 0
     sample_requests: list[str] = field(default_factory=list)
     sample_user_agents: list[str] = field(default_factory=list)
 
@@ -223,6 +227,15 @@ def evaluate_client_ip_stats(
     """
     cfg = cfg or AttackConfig()
     if cfg.ignore_private_ips and is_private_or_internal_ip(stats.client_ip):
+        return []
+    # CDN back-to-origin / WAF / shared reverse-proxy nodes fan-in traffic from
+    # many distinct real client_ips or dozens of distinct User-Agents — never
+    # treat the CDN node itself as a single-IP attacker.
+    has_scanner_ua = any(_SCANNER_UA_RE.search(ua) for ua in stats.sample_user_agents)
+    if (
+        stats.unique_client_ips >= cfg.cdn_proxy_min_client_ips
+        or (stats.unique_user_agents >= cfg.cdn_proxy_min_user_agents and not has_scanner_ua)
+    ):
         return []
     findings: list[AttackFinding] = []
     ip_share = stats.total_requests / max(stats.site_total_requests, 1)
@@ -350,6 +363,63 @@ async def detect_attacks_from_es(
     if not index_expr:
         return []
 
+    def _ip_sub_aggs(include_proxy_metrics: bool) -> dict[str, Any]:
+        sub: dict[str, Any] = {
+            "status_400": {"filter": {"term": {"status.keyword": "400"}}},
+            "status_401": {"filter": {"term": {"status.keyword": "401"}}},
+            "status_403": {"filter": {"term": {"status.keyword": "403"}}},
+            "status_404": {"filter": {"term": {"status.keyword": "404"}}},
+            "status_429": {"filter": {"term": {"status.keyword": "429"}}},
+            "status_5xx": {
+                "filter": {
+                    "terms": {"status.keyword": ["500", "502", "503", "504"]}
+                }
+            },
+            "probe_403_404": {
+                "filter": {"terms": {"status.keyword": ["403", "404"]}},
+                "aggs": {
+                    "unique_requests": {
+                        "cardinality": {"field": "request.keyword"}
+                    },
+                    "probe_samples": {
+                        "top_hits": {
+                            "size": 10,
+                            "_source": ["request", "status", "http_user_agent"],
+                            "sort": [{"@timestamp": {"order": "desc"}}],
+                        }
+                    },
+                },
+            },
+            "exploit_candidates": {
+                "filter": {
+                    "bool": {
+                        "should": _EXPLOIT_ES_SHOULD,
+                        "minimum_should_match": 1,
+                    }
+                },
+                "aggs": {
+                    "exploit_samples": {
+                        "top_hits": {
+                            "size": 10,
+                            "_source": ["request", "status", "http_user_agent"],
+                            "sort": [{"@timestamp": {"order": "desc"}}],
+                        }
+                    }
+                },
+            },
+            "samples": {
+                "top_hits": {
+                    "size": 10,
+                    "_source": ["request", "status", "http_user_agent"],
+                    "sort": [{"@timestamp": {"order": "desc"}}],
+                }
+            },
+        }
+        if include_proxy_metrics:
+            sub["unique_client_ips"] = {"cardinality": {"field": "client_ip.keyword"}}
+            sub["unique_user_agents"] = {"cardinality": {"field": "http_user_agent.keyword"}}
+        return sub
+
     body: dict[str, Any] = {
         "size": 0,
         "query": {
@@ -377,56 +447,20 @@ async def detect_attacks_from_es(
                     },
                     "by_ip": {
                         "terms": {"field": "remote_addr.keyword", "size": 20},
+                        "aggs": _ip_sub_aggs(include_proxy_metrics=True),
+                    },
+                    "with_real_client_ip": {
+                        "filter": {
+                            "bool": {
+                                "must": [{"exists": {"field": "client_ip.keyword"}}],
+                                "must_not": [{"term": {"client_ip.keyword": ""}}],
+                            }
+                        },
                         "aggs": {
-                            "status_400": {"filter": {"term": {"status.keyword": "400"}}},
-                            "status_401": {"filter": {"term": {"status.keyword": "401"}}},
-                            "status_403": {"filter": {"term": {"status.keyword": "403"}}},
-                            "status_404": {"filter": {"term": {"status.keyword": "404"}}},
-                            "status_429": {"filter": {"term": {"status.keyword": "429"}}},
-                            "status_5xx": {
-                                "filter": {
-                                    "terms": {"status.keyword": ["500", "502", "503", "504"]}
-                                }
-                            },
-                            "probe_403_404": {
-                                "filter": {"terms": {"status.keyword": ["403", "404"]}},
-                                "aggs": {
-                                    "unique_requests": {
-                                        "cardinality": {"field": "request.keyword"}
-                                    },
-                                    "probe_samples": {
-                                        "top_hits": {
-                                            "size": 10,
-                                            "_source": ["request", "status", "http_user_agent"],
-                                            "sort": [{"@timestamp": {"order": "desc"}}],
-                                        }
-                                    },
-                                },
-                            },
-                            "exploit_candidates": {
-                                "filter": {
-                                    "bool": {
-                                        "should": _EXPLOIT_ES_SHOULD,
-                                        "minimum_should_match": 1,
-                                    }
-                                },
-                                "aggs": {
-                                    "exploit_samples": {
-                                        "top_hits": {
-                                            "size": 10,
-                                            "_source": ["request", "status", "http_user_agent"],
-                                            "sort": [{"@timestamp": {"order": "desc"}}],
-                                        }
-                                    }
-                                },
-                            },
-                            "samples": {
-                                "top_hits": {
-                                    "size": 10,
-                                    "_source": ["request", "status", "http_user_agent"],
-                                    "sort": [{"@timestamp": {"order": "desc"}}],
-                                }
-                            },
+                            "by_real_client_ip": {
+                                "terms": {"field": "client_ip.keyword", "size": 20},
+                                "aggs": _ip_sub_aggs(include_proxy_metrics=False),
+                            }
                         },
                     },
                 },
@@ -441,6 +475,7 @@ async def detect_attacks_from_es(
         return []
 
     findings: list[AttackFinding] = []
+    seen_keys: set[str] = set()
     site_buckets = resp.get("aggregations", {}).get("by_site", {}).get("buckets", [])
     for site_b in site_buckets:
         site = str(site_b.get("key") or "").strip().lower()
@@ -454,7 +489,16 @@ async def detect_attacks_from_es(
         site_total = int(site_b.get("doc_count", 0) or 0)
         site_5xx = int((site_b.get("site_5xx") or {}).get("doc_count", 0) or 0)
 
-        for ip_b in (site_b.get("by_ip") or {}).get("buckets", []):
+        ip_bucket_sources = [
+            ((site_b.get("by_ip") or {}).get("buckets", []), True),
+            (
+                ((site_b.get("with_real_client_ip") or {}).get("by_real_client_ip") or {}).get("buckets", []),
+                False,
+            ),
+        ]
+
+        for ip_buckets, is_remote_addr_bucket in ip_bucket_sources:
+          for ip_b in ip_buckets:
             client_ip = str(ip_b.get("key") or "").strip()
             if not client_ip:
                 continue
@@ -571,6 +615,17 @@ async def detect_attacks_from_es(
             )
             effective_bruteforce = auth_rejects if sensitive_post_rejects >= 2 else 0
 
+            uniq_cips = (
+                int((ip_b.get("unique_client_ips") or {}).get("value", 0) or 0)
+                if is_remote_addr_bucket
+                else 0
+            )
+            uniq_uas = (
+                int((ip_b.get("unique_user_agents") or {}).get("value", 0) or 0)
+                if is_remote_addr_bucket
+                else 0
+            )
+
             stats = ClientIPStats(
                 site=site,
                 client_ip=client_ip,
@@ -586,10 +641,15 @@ async def detect_attacks_from_es(
                 unique_probe_paths=unique_probe_paths,
                 exploit_hits=verified_exploit_hits,
                 sensitive_post_rejects=effective_bruteforce,
+                unique_client_ips=uniq_cips,
+                unique_user_agents=uniq_uas,
                 sample_requests=prioritized_samples,
                 sample_user_agents=sample_uas,
             )
-            findings.extend(evaluate_client_ip_stats(stats, cfg))
+            for f in evaluate_client_ip_stats(stats, cfg):
+                if f.dedup_key not in seen_keys:
+                    seen_keys.add(f.dedup_key)
+                    findings.append(f)
 
     return findings
 
