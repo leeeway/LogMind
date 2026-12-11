@@ -190,15 +190,7 @@ def _build_error_log_alert(
         f"",
         f"**日志证据**:",
         f"{localized_summary[:1500]}",
-        f"",
-        f"---",
     ])
-    settings = get_settings()
-    app_url = (getattr(settings, "public_app_url", "") or "").strip().rstrip("/")
-    if app_url:
-        lines.append(f"> 请及时排查处理。[登录 LogMind 平台查看完整日志]({app_url})")
-    else:
-        lines.append(f"> 请及时排查处理。登录 LogMind 平台查看完整日志。")
     return "\n".join(lines)
 
 
@@ -233,37 +225,27 @@ def _build_ai_analysis_alert(
 
     source = domain or host_name or "未知"
 
+    site_line = f"{source}{env_tag}"
+    if lang_display:
+        site_line = f"{site_line} ({lang_display})"
+
     lines = [
         f"## {emoji} LogMind AI 分析告警",
         f"",
-        f"**告警级别**: {severity.upper()}",
         f"**业务线**: {business_line}",
-        f"**站点**: {source}{env_tag}",
+        f"**站点**: {site_line}",
     ]
-    if lang_display:
-        lines.append(f"**语言**: {lang_display}")
     if time_from and time_to:
         time_range = _format_time_range(time_from, time_to)
         if time_range != "未知":
             lines.append(f"**时间范围**: {time_range}")
     lines.extend([
         f"**扫描日志数**: {log_count} 条",
-        f"**任务ID**: {task_id[:8]}...",
         f"",
         f"---",
         f"",
-        f"**摘要**:",
         f"{content[:2000]}",
-        f"",
-        f"---",
     ])
-
-    settings = get_settings()
-    app_url = (getattr(settings, "public_app_url", "") or "").strip().rstrip("/")
-    if app_url:
-        lines.append(f"> 请及时处理。[登录 LogMind 平台查看完整分析报告]({app_url}/analysis/{task_id})")
-    else:
-        lines.append(f"> 请及时处理。登录 LogMind 平台查看完整分析报告。")
 
     return "\n".join(lines)
 
@@ -496,9 +478,6 @@ def _build_predictive_alert(
         f"",
         f"**趋势分析结论**:",
         f"{detail}",
-        f"",
-        f"---",
-        f"> 趋势预测显示近期错误率可能有显著上升，请提前排查潜在隐患。登录 LogMind 平台查看监控大盘。"
     ]
     return "\n".join(lines)
 
@@ -528,6 +507,68 @@ async def notify_predictive_alert(
         baseline_mean=baseline_mean,
         confidence_pct=confidence_pct,
         detail=detail,
+    )
+    return await send_webhook_notification(content, webhook_url=webhook_url)
+
+
+def _build_keyword_rule_alert(
+    rule_name: str,
+    business_line: str,
+    severity: str,
+    keywords: list[str],
+    hit_count: int,
+    samples: list[str],
+    time_from: datetime | None = None,
+    time_to: datetime | None = None,
+) -> str:
+    """Template: Keyword Rule Alert — Immediate notification when a custom keyword rule matches."""
+    emoji_map = {"critical": "🔴", "error": "🟠", "warning": "🟡", "info": "🔵"}
+    emoji = emoji_map.get(severity.lower(), "🔴")
+    time_range = _format_time_range(time_from, time_to)
+
+    lines = [
+        f"## {emoji} LogMind 关键词告警",
+        "",
+        f"**规则名称**: {rule_name}",
+        f"**告警级别**: {severity.upper()}",
+        f"**业务线**: {business_line}",
+        f"**命中关键词**: {', '.join(keywords)}",
+        f"**命中条数**: {hit_count} 条",
+        f"**时间范围**: {time_range}",
+        "",
+        "---",
+        "",
+        "**日志样例**:",
+    ]
+    for sample in samples[:3]:
+        clean = _localize_inline_timestamps(sample.replace("\n", " ").strip())
+        if len(clean) > 300:
+            clean = clean[:300] + "..."
+        lines.append(f"- `{clean}`")
+    return "\n".join(lines)
+
+
+async def notify_keyword_rule_alert(
+    rule_name: str,
+    business_line: str,
+    severity: str,
+    keywords: list[str],
+    hit_count: int,
+    samples: list[str],
+    time_from: datetime | None = None,
+    time_to: datetime | None = None,
+    webhook_url: str | None = None,
+) -> bool:
+    """Send a keyword rule alert notification."""
+    content = _build_keyword_rule_alert(
+        rule_name=rule_name,
+        business_line=business_line,
+        severity=severity,
+        keywords=keywords,
+        hit_count=hit_count,
+        samples=samples,
+        time_from=time_from,
+        time_to=time_to,
     )
     return await send_webhook_notification(content, webhook_url=webhook_url)
 
