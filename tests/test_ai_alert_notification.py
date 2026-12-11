@@ -8,6 +8,20 @@ import pytest
 from logmind.domain.analysis.pipeline import PipelineContext
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", ["warning", "error", "info", None])
+async def test_sender_blocks_noncritical_even_with_p0_priority(monkeypatch, severity):
+    from logmind.domain.analysis import tasks
+
+    notify = AsyncMock()
+    monkeypatch.setattr("logmind.domain.alert.channels.webhook.notify_ai_alert", notify)
+    ctx = PipelineContext(tenant_id="tenant-1", task_id="noncritical", business_line_id="biz-1")
+    ctx.priority_decision = {"priority": "P0", "should_notify": True}
+    ctx.alerts_fired = [{"severity": severity, "content": "普通异常"}]
+    await tasks._send_ai_alerts(ctx, webhook_url="", task_id=ctx.task_id)
+    notify.assert_not_called()
+
+
 def test_ai_alert_location_summary_omits_duplicate_cause(monkeypatch):
     from logmind.domain.analysis import tasks
 
@@ -298,7 +312,7 @@ async def test_ai_alert_content_includes_priority_reason_and_limited_log_refs(mo
     }
     ctx.alerts_fired = [
         {
-            "severity": "warning",
+            "severity": "critical",
             "content": "数据库连接池耗尽",
             "source_log_refs": json.dumps(["log-1", "log-2", "log-3", "log-4"]),
         }
@@ -395,12 +409,10 @@ async def test_ai_alert_content_is_concise_location_summary_with_deep_link(monke
     assert "问题:" in content
     assert "疑似原因:" in content
     assert "证据:" in content
-    assert "下一步:" in content
+    assert "下一步:" not in content
     assert "分析入口: https://logmind.example.com/analysis/task-locate-1" in content
     assert "RedisCluster" in content
     assert "Redis 连接池耗尽" in content
-    assert "检查 Redis maxclients" in content
-    assert "确认 Checkout 线程池是否堆积" not in content
     assert "log-4" not in content
     assert len(content) <= 1600
 
@@ -449,7 +461,7 @@ async def test_ai_alert_without_public_app_url_uses_task_id_not_fake_link(monkey
     )
     ctx.priority_decision = {"priority": "P2", "score": 35, "reason": "低优先级观察"}
     ctx.alerts_fired = [{
-        "severity": "warning",
+        "severity": "critical",
         "content": "数据库连接池等待超时",
         "confidence_score": 0.7,
     }]
@@ -534,7 +546,7 @@ async def test_p0_auto_incident_initial_event_contains_location_summary(monkeypa
     assert event_contents
     assert "问题:" in event_contents[0]
     assert "疑似原因:" in event_contents[0]
-    assert "下一步:" in event_contents[0]
+    assert "下一步:" not in event_contents[0]
     assert "https://logmind.example.com/analysis/task-p0" in event_contents[0]
 
 

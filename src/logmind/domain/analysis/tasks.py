@@ -637,11 +637,6 @@ def _build_alert_location_summary(
             "证据:",
             *[f"- {line}" for line in evidence_lines],
         ])
-    if verification_lines:
-        lines.extend([
-            "下一步:",
-            *[f"- {line}" for line in verification_lines],
-        ])
     if reason:
         lines.append(f"通知原因: {reason}")
     lines.append(f"分析入口: {_analysis_entry_text(ctx.task_id)}")
@@ -1143,6 +1138,9 @@ async def _send_ai_alerts(ctx, webhook_url: str, task_id: str):
             )
             continue
         severity = alert.get("severity", "warning")
+        if severity != "critical":
+            logger.info("ai_alert_skipped_non_critical", severity=severity, task_id=task_id)
+            continue
 
         # Prepend priority + issue status labels to alert content
         priority = ctx.priority_decision.get("priority", "P1")
