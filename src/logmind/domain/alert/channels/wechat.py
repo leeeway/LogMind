@@ -54,17 +54,11 @@ async def send_wechat_alert(
     # Build markdown message
     markdown_content = f"""## {emoji} LogMind 日志告警
 
-**告警级别**: {severity.upper()}
 **业务线**: {business_line}
-**分析任务**: {task_id[:8]}...
 
 ---
 
-**告警内容**:
-{content[:2000]}
-
----
-> 请及时处理，如需详情请登录 LogMind 平台查看。"""
+{content[:2000]}"""
 
     payload = {
         "msgtype": "markdown",
