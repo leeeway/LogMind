@@ -134,6 +134,7 @@ class KibanaProxyClient:
         self._verify_certs = verify_certs
         self._timeout = float(request_timeout or 30)
         self._http: httpx.AsyncClient | None = None
+        self._use_internal_search: bool = False
 
         self.cat = _KibanaProxyCatAPI(self)
         self.cluster = _KibanaProxyClusterAPI(self)
@@ -188,6 +189,45 @@ class KibanaProxyClient:
             )
         return data
 
+    @staticmethod
+    def _is_console_proxy_unavailable(err: Exception) -> bool:
+        msg = str(err)
+        return (
+            "Kibana proxy HTTP 400" in msg
+            and "is not available with the current configuration" in msg
+        ) or ("Kibana proxy HTTP 403" in msg) or ("Kibana proxy HTTP 404" in msg)
+
+    async def _internal_search(
+        self,
+        index: str,
+        body: dict[str, Any],
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Fallback to Kibana Discover's /internal/search/es when DevTools Console is disabled."""
+        url = f"{self.base_url}{self._space_prefix}/internal/search/es"
+        client = self._get_http()
+        resp = await client.post(
+            url,
+            headers={
+                "kbn-xsrf": "kibana",
+                "x-elastic-internal-origin": "Kibana",
+                "Content-Type": "application/json",
+            },
+            json={"params": {"index": index, "body": body}},
+            timeout=timeout if timeout is not None else self._timeout,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Kibana internal search HTTP {resp.status_code} for {index}: {resp.text[:300]}"
+            )
+        data = resp.json()
+        raw = data.get("rawResponse") if isinstance(data, dict) and "rawResponse" in data else data
+        if isinstance(raw, dict):
+            hits = raw.get("hits")
+            if isinstance(hits, dict) and isinstance(hits.get("total"), int):
+                hits["total"] = {"value": hits["total"], "relation": "eq"}
+        return raw
+
     async def search(
         self,
         index: str,
@@ -224,12 +264,21 @@ class KibanaProxyClient:
             if v is not None and k not in {"allow_no_indices", "expand_wildcards"}:
                 payload[k] = v
 
+        if self._use_internal_search:
+            return await self._internal_search(index, payload, timeout=request_timeout)
+
         es_path = f"{index}/_search"
         if ignore_unavailable:
             es_path += "?ignore_unavailable=true"
-        return await self._proxy_request(
-            es_path, method="POST", payload=payload, timeout=request_timeout
-        )
+        try:
+            return await self._proxy_request(
+                es_path, method="POST", payload=payload, timeout=request_timeout
+            )
+        except RuntimeError as exc:
+            if self._is_console_proxy_unavailable(exc):
+                self._use_internal_search = True
+                return await self._internal_search(index, payload, timeout=request_timeout)
+            raise
 
     async def count(
         self,
@@ -241,7 +290,25 @@ class KibanaProxyClient:
         payload: dict[str, Any] = dict(body) if body else {}
         if query is not None:
             payload["query"] = query
-        return await self._proxy_request(f"{index}/_count", method="POST", payload=payload)
+
+        async def _count_via_internal() -> dict[str, Any]:
+            raw = await self._internal_search(
+                index, {**payload, "size": 0, "track_total_hits": True}
+            )
+            tot = (raw.get("hits") or {}).get("total", 0)
+            val = tot.get("value", 0) if isinstance(tot, dict) else int(tot or 0)
+            return {"count": int(val)}
+
+        if self._use_internal_search:
+            return await _count_via_internal()
+
+        try:
+            return await self._proxy_request(f"{index}/_count", method="POST", payload=payload)
+        except RuntimeError as exc:
+            if self._is_console_proxy_unavailable(exc):
+                self._use_internal_search = True
+                return await _count_via_internal()
+            raise
 
     async def mget(
         self,
@@ -263,14 +330,17 @@ class KibanaProxyClient:
         )
         client = self._get_http()
         resp = await client.get(url)
-        if resp.status_code >= 400:
-            raise RuntimeError(
-                f"Kibana saved_objects HTTP {resp.status_code}: {resp.text[:300]}"
-            )
-        return int(resp.json().get("total", 0))
+        if resp.status_code < 400:
+            return int(resp.json().get("total", 0))
+        dv_resp = await client.get(f"{self.base_url}{self._space_prefix}/api/data_views")
+        if dv_resp.status_code < 400:
+            return len(dv_resp.json().get("data_view", []))
+        raise RuntimeError(
+            f"Kibana saved_objects HTTP {resp.status_code}: {resp.text[:300]}"
+        )
 
     async def list_index_patterns(self, per_page: int = 500) -> list[str]:
-        """Fetch all Kibana index-pattern titles in this space."""
+        """Fetch all Kibana index-pattern / data-view titles in this space."""
         client = self._get_http()
         page = 1
         titles: list[str] = []
@@ -281,6 +351,16 @@ class KibanaProxyClient:
             )
             resp = await client.get(url)
             if resp.status_code >= 400:
+                if page == 1:
+                    dv_resp = await client.get(
+                        f"{self.base_url}{self._space_prefix}/api/data_views"
+                    )
+                    if dv_resp.status_code < 400:
+                        return [
+                            v.get("title", "")
+                            for v in dv_resp.json().get("data_view", [])
+                            if v.get("title")
+                        ]
                 raise RuntimeError(
                     f"Kibana saved_objects HTTP {resp.status_code}: {resp.text[:300]}"
                 )
