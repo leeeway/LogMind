@@ -1554,6 +1554,11 @@ async def _run_http_attack_check(
         for ip in (getattr(settings, "http_access_attack_allowlist_ips", "") or "").split(",")
         if ip.strip()
     )
+    internal_host_prefixes = tuple(
+        p.strip().lower()
+        for p in (getattr(settings, "http_access_attack_internal_host_prefixes", "") or "").split(",")
+        if p.strip()
+    )
     cfg = AttackConfig(
         min_probe_hits=int(getattr(settings, "http_access_attack_min_probe_hits", 30)),
         min_unique_paths=int(getattr(settings, "http_access_attack_min_unique_paths", 10)),
@@ -1563,7 +1568,20 @@ async def _run_http_attack_check(
         bruteforce_min_hits=int(getattr(settings, "http_access_attack_bruteforce_min_hits", 100)),
         cooldown_minutes=int(getattr(settings, "http_access_attack_cooldown_minutes", 30)),
         allowlist_ips=allowlist_ips,
+        cross_site_min_sites=int(getattr(settings, "http_access_attack_cross_site_min_sites", 4)),
+        cross_site_min_probe_hits=int(getattr(settings, "http_access_attack_cross_site_min_probe_hits", 40)),
+        internal_host_prefixes=internal_host_prefixes,
+        internal_min_hits=int(getattr(settings, "http_access_attack_internal_min_hits", 20)),
+        internal_min_write_hits=int(getattr(settings, "http_access_attack_internal_min_write_hits", 3)),
+        internal_baseline_days=int(getattr(settings, "http_access_attack_internal_baseline_days", 14)),
+        internal_baseline_min_days=int(getattr(settings, "http_access_attack_internal_baseline_min_days", 3)),
     )
+
+    redis_client = None
+    try:
+        redis_client = get_redis_client()
+    except Exception:
+        redis_client = None
 
     es = es_client or get_es_client()
     findings = await detect_attacks_from_es(
@@ -1573,17 +1591,13 @@ async def _run_http_attack_check(
         time_to=time_to,
         cfg=cfg,
         allowed_suffixes=suffixes,
+        redis_client=redis_client,
     )
     if not findings:
         return {"detected": 0, "notified": 0}
 
     cooldown_sec = max(cfg.cooldown_minutes, 1) * 60
     due_findings = []
-    redis_client = None
-    try:
-        redis_client = get_redis_client()
-    except Exception:
-        redis_client = None
 
     for finding in findings:
         if redis_client is not None:

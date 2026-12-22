@@ -13,9 +13,11 @@ from logmind.domain.http_access.attack_detector import (
     build_attack_notification,
     detect_attacks_from_es,
     evaluate_client_ip_stats,
+    evaluate_internal_site_intrusion,
     is_exploit_or_scanner_request,
     is_private_or_internal_ip,
     is_static_asset_request,
+    learn_internal_baseline_ips_from_es,
 )
 
 
@@ -281,3 +283,178 @@ def test_allowlisted_ip_and_cidr_are_never_flagged():
     assert evaluate_client_ip_stats(stats, AttackConfig(allowlist_ips=("198.51.100.0/24",))) == []
     # Without allowlist, the same traffic triggers cc_flood
     assert len(evaluate_client_ip_stats(stats, AttackConfig())) == 1
+
+
+def test_ueditor_ashx_and_ssrf_exploit_payload_detection():
+    """UEditor .NET dangerous handlers and explicit SSRF URLs must be detected, without flagging normal .ashx."""
+    assert is_exploit_or_scanner_request("GET /editor/net/getRemoteImage.ashx HTTP/1.1") is True
+    assert is_exploit_or_scanner_request("GET /editor/net/getRemoteImage.ASHX/ HTTP/1.1") is True
+    assert is_exploit_or_scanner_request("POST /editor/net/fileUp.ashx HTTP/1.1") is True
+    assert is_exploit_or_scanner_request("POST /editor/net/imageUp.ashx?action=catchimage HTTP/1.1") is True
+    assert is_exploit_or_scanner_request("GET /proxy?url=http%3A%2F%2F127.0.0.1%2Fa.jpg HTTP/1.1") is True
+    assert is_exploit_or_scanner_request("GET /fetch?u=http://169.254.169.254/latest/meta-data/ HTTP/1.1") is True
+    # Normal business .ashx endpoint must NOT be flagged
+    assert is_exploit_or_scanner_request("POST /Api/Order/Submit.ashx?uid=123 HTTP/1.1", "Mozilla/5.0") is False
+
+
+def test_internal_site_intrusion_respects_baseline_and_fails_closed():
+    """Unknown public IP writing to internal-prefix site alerts P0; baseline/allowlist/missing-baseline do not."""
+    cfg = AttackConfig(
+        internal_host_prefixes=("interface.", "internal."),
+        internal_min_hits=20,
+        internal_min_write_hits=3,
+        allowlist_ips=("198.51.100.10",),
+    )
+    baseline = {"198.51.100.20"}
+
+    # Fail-closed when baseline is None or empty (prevents cold-start noise)
+    unknown_writer = ClientIPStats(
+        site="interface.service.example.com",
+        client_ip="203.0.113.99",
+        total_requests=7,
+        site_total_requests=500,
+        write_requests=6,
+        sample_requests=["[201] POST /v1/server HTTP/1.1"],
+    )
+    assert evaluate_internal_site_intrusion(unknown_writer, cfg, None) is None
+    assert evaluate_internal_site_intrusion(unknown_writer, cfg, set()) is None
+
+    # Unknown IP with >= 3 writes triggers P0 even when HTTP 200/201
+    finding = evaluate_internal_site_intrusion(unknown_writer, cfg, baseline)
+    assert finding is not None
+    assert finding.attack_type == "internal_site_intrusion"
+    assert finding.severity == "P0"
+
+    # Baseline IP and allowlisted IP are suppressed (zero noise)
+    baseline_caller = ClientIPStats(
+        site="interface.service.example.com",
+        client_ip="198.51.100.20",
+        total_requests=500,
+        site_total_requests=1000,
+        write_requests=100,
+    )
+    assert evaluate_internal_site_intrusion(baseline_caller, cfg, baseline) is None
+
+    allowlisted_caller = ClientIPStats(
+        site="interface.service.example.com",
+        client_ip="198.51.100.10",
+        total_requests=500,
+        site_total_requests=1000,
+        write_requests=100,
+    )
+    assert evaluate_internal_site_intrusion(allowlisted_caller, cfg, baseline) is None
+
+
+@pytest.mark.asyncio
+async def test_cross_site_scan_probe_consolidates_multi_domain_attacker():
+    """Single IP probing >= 4 sites below per-site threshold triggers one consolidated cross_site_scan_probe."""
+    def _site_bucket(site: str, ip: str, n404: int) -> dict:
+        return {
+            "key": site,
+            "doc_count": 500,
+            "site_5xx": {"doc_count": 0},
+            "by_ip": {
+                "buckets": [
+                    {
+                        "key": ip,
+                        "doc_count": n404 + 2,
+                        "status_400": {"doc_count": 0},
+                        "status_401": {"doc_count": 0},
+                        "status_403": {"doc_count": 2},
+                        "status_404": {"doc_count": n404},
+                        "status_429": {"doc_count": 0},
+                        "status_5xx": {"doc_count": 0},
+                        "write_requests": {"doc_count": 0},
+                        "probe_403_404": {
+                            "doc_count": n404 + 2,
+                            "unique_requests": {"value": 6},
+                            "probe_samples": {
+                                "hits": {
+                                    "hits": [
+                                        {
+                                            "_source": {
+                                                "request": "GET /admin/login HTTP/1.1",
+                                                "status": "404",
+                                                "http_user_agent": "Mozilla/5.0",
+                                            }
+                                        }
+                                    ]
+                                }
+                            },
+                        },
+                        "exploit_candidates": {"doc_count": 0, "exploit_samples": {"hits": {"hits": []}}},
+                        "samples": {
+                            "hits": {
+                                "hits": [
+                                    {
+                                        "_source": {
+                                            "request": "GET /admin/login HTTP/1.1",
+                                            "status": "404",
+                                            "http_user_agent": "Mozilla/5.0",
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                ]
+            },
+        }
+
+    mock_es = AsyncMock()
+    mock_es.search.return_value = {
+        "aggregations": {
+            "by_site": {
+                "buckets": [
+                    _site_bucket("a.example.com", "203.0.113.77", 12),
+                    _site_bucket("b.example.com", "203.0.113.77", 12),
+                    _site_bucket("c.example.com", "203.0.113.77", 12),
+                    _site_bucket("d.example.com", "203.0.113.77", 12),
+                ]
+            }
+        }
+    }
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    findings = await detect_attacks_from_es(mock_es, ["nginx-log-json"], now, now)
+    cross = [f for f in findings if f.attack_type == "cross_site_scan_probe"]
+    assert len(cross) == 1
+    assert cross[0].client_ip == "203.0.113.77"
+    assert cross[0].unique_paths == 4
+
+
+@pytest.mark.asyncio
+async def test_learn_internal_baseline_ips_from_es_filters_transient_scanners():
+    """Only public IPs active on >= min_active_days distinct days enter the trusted baseline."""
+    mock_es = AsyncMock()
+    mock_es.search.return_value = {
+        "aggregations": {
+            "by_ip": {
+                "buckets": [
+                    {
+                        "key": "198.51.100.20",
+                        "doc_count": 3000,
+                        "active_days": {"buckets": [{"key": 1}, {"key": 2}, {"key": 3}, {"key": 4}]},
+                    },
+                    {
+                        "key": "203.0.113.99",
+                        "doc_count": 50,
+                        "active_days": {"buckets": [{"key": 1}]},
+                    },
+                    {
+                        "key": "10.0.0.5",
+                        "doc_count": 5000,
+                        "active_days": {"buckets": [{"key": 1}, {"key": 2}, {"key": 3}]},
+                    },
+                ]
+            }
+        }
+    }
+    now = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    baseline = await learn_internal_baseline_ips_from_es(
+        mock_es,
+        ["nginx-log-json"],
+        ("interface.",),
+        now,
+        min_active_days=3,
+    )
+    assert baseline == {"198.51.100.20"}

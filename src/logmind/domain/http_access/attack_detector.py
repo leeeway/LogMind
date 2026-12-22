@@ -17,9 +17,10 @@ Precision-first L7 attack detection over Nginx / Ingress JSON access logs:
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,12 @@ _EXPLOIT_URI_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:/etc/passwd|/proc/self/environ|/bin/sh|/bin/bash)", re.IGNORECASE),
     re.compile(r"(?:union(?:\s|\+|%20)+(?:all(?:\s|\+|%20)+)?select|sleep\s*\(|benchmark\s*\(|information_schema)", re.IGNORECASE),
     re.compile(r"(?:\$\{jndi:|<script\b|javascript:|onerror\s*=|onload\s*=)", re.IGNORECASE),
+    # Legacy UEditor .NET SSRF / arbitrary file upload handlers
+    re.compile(r"/(?:getremoteimage|fileup|scrawlup|imagemanager)\.ashx(?:/|\?|$)", re.IGNORECASE),
+    re.compile(r"/imageup\.ashx\?[^ ]*action=(?:catchimage|uploadfile|uploadscrawl)", re.IGNORECASE),
+    # Explicit SSRF targets in query string (cloud metadata or loopback/RFC1918 URLs)
+    re.compile(r"(?:169\.254\.169\.254|100\.100\.100\.200)", re.IGNORECASE),
+    re.compile(r"(?:https?(?:://|%3a%2f%2f))(?:127\.0\.0\.1|localhost|10\.\d{1,3}\.\d{1,3}\.\d{1,3})", re.IGNORECASE),
 )
 
 # Known automated security scanner / brute-force User-Agents
@@ -100,6 +107,13 @@ _EXPLOIT_ES_SHOULD: list[dict[str, Any]] = [
     {"match_phrase": {"request": "union select"}},
     {"match_phrase": {"request": "jndi:"}},
     {"match_phrase": {"request": "<script"}},
+    {"match_phrase": {"request": "getRemoteImage.ashx"}},
+    {"match_phrase": {"request": "fileUp.ashx"}},
+    {"match_phrase": {"request": "scrawlUp.ashx"}},
+    {"match_phrase": {"request": "imageManager.ashx"}},
+    {"match_phrase": {"request": "action=catchimage"}},
+    {"match_phrase": {"request": "169.254.169.254"}},
+    {"match_phrase": {"request": "127.0.0.1"}},
 ]
 
 
@@ -176,6 +190,16 @@ def is_static_or_cdn_host(site: str) -> bool:
     return bool(_STATIC_HOST_RE.search((site or "").strip().lower()))
 
 
+def is_internal_prefix_site(site: str, prefixes: tuple[str, ...] | list[str]) -> bool:
+    """Return True if ``site`` starts with any configured internal host prefix."""
+    if not prefixes:
+        return False
+    s = (site or "").strip().lower()
+    if not s:
+        return False
+    return any(s.startswith(p.strip().lower()) for p in prefixes if p and p.strip())
+
+
 def is_static_asset_request(request_line: str) -> bool:
     """Return True if the HTTP request targets a static media/asset/download file."""
     _, uri = extract_uri_from_request(request_line)
@@ -234,6 +258,13 @@ class AttackConfig:
     allowlist_ips: tuple[str, ...] = ()
     cdn_proxy_min_client_ips: int = 5
     cdn_proxy_min_user_agents: int = 15
+    cross_site_min_sites: int = 4
+    cross_site_min_probe_hits: int = 40
+    internal_host_prefixes: tuple[str, ...] = ()
+    internal_min_hits: int = 20
+    internal_min_write_hits: int = 3
+    internal_baseline_days: int = 14
+    internal_baseline_min_days: int = 3
 
 
 @dataclass
@@ -256,6 +287,7 @@ class ClientIPStats:
     sensitive_post_rejects: int = 0
     unique_client_ips: int = 0
     unique_user_agents: int = 0
+    write_requests: int = 0
     sample_requests: list[str] = field(default_factory=list)
     sample_user_agents: list[str] = field(default_factory=list)
 
@@ -425,6 +457,177 @@ def evaluate_client_ip_stats(
     return findings
 
 
+def evaluate_internal_site_intrusion(
+    stats: ClientIPStats,
+    cfg: AttackConfig,
+    baseline_ips: set[str] | None,
+) -> AttackFinding | None:
+    """
+    Detect an unknown public IP accessing a configured internal-prefix site
+    (e.g. ``interface.*``), even when requests succeed with HTTP 200/201.
+
+    Fail-closed anti-noise invariant:
+    - If ``cfg.internal_host_prefixes`` is empty or ``baseline_ips`` is None/empty,
+      return None so a cold cluster or ES error never triggers false-positive storms.
+    """
+    if not cfg.internal_host_prefixes or not baseline_ips:
+        return None
+    if not is_internal_prefix_site(stats.site, cfg.internal_host_prefixes):
+        return None
+    if cfg.ignore_private_ips and is_private_or_internal_ip(stats.client_ip):
+        return None
+    if is_allowlisted_ip(stats.client_ip, cfg.allowlist_ips):
+        return None
+    if stats.client_ip in baseline_ips:
+        return None
+    has_scanner_ua = any(_SCANNER_UA_RE.search(ua) for ua in stats.sample_user_agents)
+    if (
+        stats.unique_client_ips >= cfg.cdn_proxy_min_client_ips
+        or (stats.unique_user_agents >= cfg.cdn_proxy_min_user_agents and not has_scanner_ua)
+    ):
+        return None
+
+    write_trigger = stats.write_requests >= cfg.internal_min_write_hits
+    volume_trigger = stats.total_requests >= cfg.internal_min_hits
+    if not (write_trigger or volume_trigger):
+        return None
+
+    ip_share = stats.total_requests / max(stats.site_total_requests, 1)
+    sev = "P0" if stats.write_requests >= cfg.internal_min_write_hits else "P1"
+    detail = (
+        f"基线外陌生公网 IP {stats.client_ip} 访问内部前缀站点（总请求 {stats.total_requests} 次，"
+        f"写操作 POST/PUT/DELETE {stats.write_requests} 次）"
+    )
+    return AttackFinding(
+        site=stats.site,
+        attack_type="internal_site_intrusion",
+        severity=sev,
+        client_ip=stats.client_ip,
+        request_count=stats.total_requests,
+        site_total_requests=stats.site_total_requests,
+        ip_share=ip_share,
+        unique_paths=stats.unique_probe_paths,
+        exploit_hits=stats.exploit_hits,
+        backend_5xx=stats.site_5xx_count,
+        summary=detail,
+        sample_requests=stats.sample_requests[:5],
+        sample_user_agents=stats.sample_user_agents[:2],
+    )
+
+
+_INTERNAL_BASELINE_CACHE_KEY = "http_access:attack:internal_baseline_ips"
+_INTERNAL_BASELINE_CACHE_TTL_SEC = 6 * 3600
+
+
+async def learn_internal_baseline_ips_from_es(
+    es_client,
+    indexes: list[str],
+    prefixes: tuple[str, ...],
+    time_to: datetime,
+    *,
+    lookback_days: int = 14,
+    min_active_days: int = 3,
+    redis_client=None,
+) -> set[str] | None:
+    """
+    Auto-learn stable legitimate caller IPs for internal-prefix hosts from ES history.
+
+    An IP is trusted when it produces healthy 2xx/3xx responses on >= ``min_active_days``
+    distinct calendar days within the past ``lookback_days`` days.
+    Cached in Redis for 6 hours. Returns ``None`` on error or empty baseline (fail-closed).
+    """
+    if not prefixes or not indexes:
+        return None
+
+    if redis_client is not None:
+        try:
+            cached = await redis_client.get(_INTERNAL_BASELINE_CACHE_KEY)
+            if cached:
+                parsed = json.loads(cached if isinstance(cached, str) else cached.decode("utf-8"))
+                if isinstance(parsed, list) and parsed:
+                    return {str(ip) for ip in parsed if ip}
+        except Exception:
+            pass
+
+    index_expr = ",".join(i.strip() for i in indexes if i.strip())
+    if not index_expr:
+        return None
+
+    prefix_should = [
+        {"prefix": {"server_name.keyword": p.strip().lower()}}
+        for p in prefixes
+        if p and p.strip()
+    ]
+    if not prefix_should:
+        return None
+
+    t_from = time_to - timedelta(days=max(lookback_days, 1))
+    body: dict[str, Any] = {
+        "size": 0,
+        "query": {
+            "bool": {
+                "filter": [
+                    {
+                        "range": {
+                            "@timestamp": {
+                                "gte": t_from.isoformat(),
+                                "lte": time_to.isoformat(),
+                            }
+                        }
+                    },
+                    {"bool": {"should": prefix_should, "minimum_should_match": 1}},
+                    {"terms": {"status.keyword": ["200", "201", "204", "301", "302"]}},
+                ]
+            }
+        },
+        "aggs": {
+            "by_ip": {
+                "terms": {"field": "remote_addr.keyword", "size": 500},
+                "aggs": {
+                    "active_days": {
+                        "date_histogram": {
+                            "field": "@timestamp",
+                            "calendar_interval": "day",
+                            "min_doc_count": 1,
+                        }
+                    }
+                },
+            }
+        },
+    }
+
+    try:
+        resp = await es_client.search(index=index_expr, body=body, ignore_unavailable=True)
+    except Exception as exc:
+        logger.warning("http_attack_internal_baseline_failed", error=str(exc))
+        return None
+
+    buckets = resp.get("aggregations", {}).get("by_ip", {}).get("buckets", [])
+    baseline: set[str] = set()
+    min_days = max(min_active_days, 1)
+    for b in buckets:
+        ip = str(b.get("key") or "").strip()
+        if not ip or is_private_or_internal_ip(ip):
+            continue
+        day_buckets = (b.get("active_days") or {}).get("buckets", [])
+        if len(day_buckets) >= min_days:
+            baseline.add(ip)
+
+    if not baseline:
+        return None
+
+    if redis_client is not None:
+        try:
+            await redis_client.set(
+                _INTERNAL_BASELINE_CACHE_KEY,
+                json.dumps(sorted(baseline)),
+                ex=_INTERNAL_BASELINE_CACHE_TTL_SEC,
+            )
+        except Exception:
+            pass
+    return baseline
+
+
 async def detect_attacks_from_es(
     es_client,
     indexes: list[str],
@@ -432,6 +635,9 @@ async def detect_attacks_from_es(
     time_to: datetime,
     cfg: AttackConfig | None = None,
     allowed_suffixes: tuple[str, ...] = (),
+    *,
+    redis_client=None,
+    internal_baseline_ips: set[str] | None = None,
 ) -> list[AttackFinding]:
     """
     Query Nginx / Ingress access logs in ES using lightweight aggregations
@@ -455,6 +661,18 @@ async def detect_attacks_from_es(
             "status_5xx": {
                 "filter": {
                     "terms": {"status.keyword": ["500", "502", "503", "504"]}
+                }
+            },
+            "write_requests": {
+                "filter": {
+                    "bool": {
+                        "should": [
+                            {"prefix": {"request.keyword": "POST "}},
+                            {"prefix": {"request.keyword": "PUT "}},
+                            {"prefix": {"request.keyword": "DELETE "}},
+                        ],
+                        "minimum_should_match": 1,
+                    }
                 }
             },
             "probe_403_404": {
@@ -558,6 +776,22 @@ async def detect_attacks_from_es(
 
     findings: list[AttackFinding] = []
     seen_keys: set[str] = set()
+    # Cross-site aggregation per client_ip (zero extra ES queries)
+    cross_site_tracker: dict[str, dict[str, Any]] = {}
+
+    # Lazy-load auto-learned internal baseline only when internal_host_prefixes is configured
+    effective_baseline = internal_baseline_ips
+    if cfg.internal_host_prefixes and effective_baseline is None:
+        effective_baseline = await learn_internal_baseline_ips_from_es(
+            es_client,
+            indexes,
+            cfg.internal_host_prefixes,
+            time_to,
+            lookback_days=cfg.internal_baseline_days,
+            min_active_days=cfg.internal_baseline_min_days,
+            redis_client=redis_client,
+        )
+
     site_buckets = resp.get("aggregations", {}).get("by_site", {}).get("buckets", [])
     for site_b in site_buckets:
         site = str(site_b.get("key") or "").strip().lower()
@@ -727,6 +961,7 @@ async def detect_attacks_from_es(
                 sensitive_post_rejects=effective_bruteforce,
                 unique_client_ips=uniq_cips,
                 unique_user_agents=uniq_uas,
+                write_requests=int((ip_b.get("write_requests") or {}).get("doc_count", 0) or 0),
                 sample_requests=prioritized_samples,
                 sample_user_agents=sample_uas,
             )
@@ -734,6 +969,77 @@ async def detect_attacks_from_es(
                 if f.dedup_key not in seen_keys:
                     seen_keys.add(f.dedup_key)
                     findings.append(f)
+
+            intrusion = evaluate_internal_site_intrusion(stats, cfg, effective_baseline)
+            if intrusion is not None and intrusion.dedup_key not in seen_keys:
+                seen_keys.add(intrusion.dedup_key)
+                findings.append(intrusion)
+
+            # Accumulate cross-site probing evidence (exclude CDN/proxy nodes)
+            has_scanner_ua = any(_SCANNER_UA_RE.search(ua) for ua in sample_uas)
+            is_proxy_node = (
+                uniq_cips >= cfg.cdn_proxy_min_client_ips
+                or (uniq_uas >= cfg.cdn_proxy_min_user_agents and not has_scanner_ua)
+            )
+            site_probe_rejects = effective_403 + effective_404
+            if not is_proxy_node and (site_probe_rejects >= 3 or verified_exploit_hits >= 1):
+                entry = cross_site_tracker.setdefault(
+                    client_ip,
+                    {
+                        "sites": set(),
+                        "rejects": 0,
+                        "exploits": 0,
+                        "site_5xx": 0,
+                        "samples": [],
+                        "uas": [],
+                    },
+                )
+                if site not in entry["sites"]:
+                    entry["sites"].add(site)
+                    entry["rejects"] += site_probe_rejects
+                    entry["exploits"] += verified_exploit_hits
+                    entry["site_5xx"] += site_5xx
+                    for s_req in prioritized_samples[:2]:
+                        tagged = f"{site} {s_req}"
+                        if tagged not in entry["samples"] and len(entry["samples"]) < 5:
+                            entry["samples"].append(tagged)
+                    for ua in sample_uas[:1]:
+                        if ua not in entry["uas"] and len(entry["uas"]) < 2:
+                            entry["uas"].append(ua)
+
+    for client_ip, entry in cross_site_tracker.items():
+        probed_sites = sorted(entry["sites"])
+        total_rejects = int(entry["rejects"])
+        total_exploits = int(entry["exploits"])
+        if (
+            len(probed_sites) >= cfg.cross_site_min_sites
+            and (total_rejects >= cfg.cross_site_min_probe_hits or total_exploits >= cfg.min_exploit_hits)
+        ):
+            sev = "P0" if (entry["site_5xx"] >= 10 or total_exploits >= cfg.min_exploit_hits) else "P1"
+            sites_preview = ", ".join(probed_sites[:4])
+            if len(probed_sites) > 4:
+                sites_preview += f" 等 {len(probed_sites)} 个站点"
+            cross_finding = AttackFinding(
+                site="_global_",
+                attack_type="cross_site_scan_probe",
+                severity=sev,
+                client_ip=client_ip,
+                request_count=total_rejects + total_exploits,
+                site_total_requests=total_rejects + total_exploits,
+                ip_share=1.0,
+                unique_paths=len(probed_sites),
+                exploit_hits=total_exploits,
+                backend_5xx=int(entry["site_5xx"]),
+                summary=(
+                    f"来源 IP {client_ip} 跨站扫描 {len(probed_sites)} 个站点（{sites_preview}），"
+                    f"累计非静态 403/404 探测 {total_rejects} 次、漏洞载荷 {total_exploits} 次"
+                ),
+                sample_requests=entry["samples"][:5],
+                sample_user_agents=entry["uas"][:2],
+            )
+            if cross_finding.dedup_key not in seen_keys:
+                seen_keys.add(cross_finding.dedup_key)
+                findings.append(cross_finding)
 
     return findings
 
@@ -749,6 +1055,8 @@ def build_attack_notification(
         "exploit_payload_probe": "漏洞利用载荷 / 扫描器探测",
         "cc_flood": "单 IP 高频 CC 洪泛",
         "api_bruteforce": "敏感接口高频爆破",
+        "cross_site_scan_probe": "单 IP 跨站扫描探测",
+        "internal_site_intrusion": "未知公网 IP 访问内部接口",
     }
 
     def _fmt(dt: datetime) -> str:

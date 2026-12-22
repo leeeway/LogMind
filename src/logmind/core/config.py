@@ -167,6 +167,13 @@ class Settings(BaseSettings):
     http_access_attack_bruteforce_min_hits: int = 100
     http_access_attack_cooldown_minutes: int = 30
     http_access_attack_allowlist_ips: str = ""  # Comma-separated trusted IPs/CIDRs (e.g. "203.0.113.10,198.51.100.0/24")
+    http_access_attack_cross_site_min_sites: int = 4
+    http_access_attack_cross_site_min_probe_hits: int = 40
+    http_access_attack_internal_host_prefixes: str = ""  # Comma-separated internal host prefixes (e.g. "interface.,internal.")
+    http_access_attack_internal_min_hits: int = 20
+    http_access_attack_internal_min_write_hits: int = 3
+    http_access_attack_internal_baseline_days: int = 14
+    http_access_attack_internal_baseline_min_days: int = 3
 
     @property
     def http_access_index_list(self) -> tuple[str, ...]:
