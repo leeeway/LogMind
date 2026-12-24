@@ -332,9 +332,9 @@ class LogPreprocessStage(PipelineStage):
                 item.update(group_info)
             selected_evidence.append(item)
 
-            # Enterprise gy.* context
+            # Enterprise gy.* context (fallback to gy.service for Windows/background services)
             gy = log.get("gy", {}) if isinstance(log.get("gy"), dict) else {}
-            domain = gy.get("domain", "")
+            domain = gy.get("domain") or gy.get("service") or ""
             branch = gy.get("branch", "")
 
             # Host context (for C# VM / container deployed services)

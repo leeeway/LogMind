@@ -56,12 +56,28 @@ class LogFetchStage(PipelineStage):
         ctx.log_metadata["fetched_count"] = len(ctx.raw_logs)
 
         # Shared metadata policy; keep rolling-deployment versions per instance.
+        from collections import Counter
         from logmind.domain.log.events import metadata
         records = [metadata(log) for log in ctx.raw_logs]
         for attribute, key in (("domain", "domain"), ("branch", "branch"), ("host_name", "host_name")):
-            values = list(dict.fromkeys(r[key] for r in records if r[key]))
-            if not getattr(ctx, attribute) and len(values) == 1:
-                setattr(ctx, attribute, values[0])
+            if getattr(ctx, attribute):
+                continue
+            non_empty = [r[key] for r in records if r[key]]
+            if not non_empty:
+                continue
+            counts = Counter(non_empty)
+            if len(counts) == 1:
+                setattr(ctx, attribute, next(iter(counts)))
+            elif attribute == "domain":
+                top_val, top_cnt = counts.most_common(1)[0]
+                if top_cnt / len(non_empty) >= 0.7:
+                    setattr(ctx, attribute, top_val)
+                else:
+                    setattr(ctx, attribute, f"{top_val} 等{len(counts)}个服务")
+            elif attribute == "host_name":
+                top_val, top_cnt = counts.most_common(1)[0]
+                if top_cnt / len(non_empty) >= 0.7:
+                    setattr(ctx, attribute, top_val)
         versions = list(dict.fromkeys(r["image_version"] for r in records if r["image_version"]))
         ctx.image_version = versions[0] if len(versions) == 1 else ""
         instances = {}

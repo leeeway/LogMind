@@ -403,7 +403,8 @@ def _compact_text(text: str, max_chars: int) -> str:
 
 
 def _normalize_alert_text_for_compare(text: str) -> str:
-    return re.sub(r"[^\w\u4e00-\u9fff]+", "", (text or "").lower())
+    cleaned = re.sub(r"[（(]\s*评分\s*\d+%?\s*[)）]\s*$", "", (text or "").strip())
+    return re.sub(r"[^\w\u4e00-\u9fff]+", "", cleaned.lower())
 
 
 def _is_redundant_alert_text(candidate: str, reference: str) -> bool:
@@ -420,7 +421,14 @@ def _is_redundant_alert_text(candidate: str, reference: str) -> bool:
     # Independently truncated issue/cause strings often share the same opening.
     from os.path import commonprefix
     shared = len(commonprefix((shorter, longer)))
-    return shared >= 80 and shared >= len(shorter) * 0.5
+    if shared >= 80 and shared >= len(shorter) * 0.5:
+        return True
+    # Near-duplicate issue & cause sentences (e.g. only 1 extra clause + trailing "(评分 79%)")
+    if len(shorter) >= 20:
+        from difflib import SequenceMatcher
+        if SequenceMatcher(None, shorter, longer).ratio() >= 0.72:
+            return True
+    return False
 
 
 def _analysis_entry_text(task_id: str) -> str:

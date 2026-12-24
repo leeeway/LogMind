@@ -120,7 +120,7 @@ def metadata(source: dict) -> dict:
     if not version and suffix:
         version, version_source = suffix.group(1), "gy.podname"
     return {
-        "domain": gy.get("domain", ""),
+        "domain": gy.get("domain") or gy.get("service") or "",
         "branch": gy.get("branch", ""),
         "filetype": gy.get("filetype", ""),
         "pod_name": pod,
