@@ -39,6 +39,10 @@ _HEADER_RE = re.compile(
     r"[^\r\n]+"
 )
 _BASIC_AUTH_URL_RE = re.compile(r"(?i)(https?://)([^\s/:@]+):([^\s/@]+)@")
+_CREDENTIAL_FAST_GATE_RE = re.compile(
+    r"(?i)(?:password|passwd|pwd|salt|secret|token|apikey|api_key|credential"
+    r"|sign|session|bearer|jwt|private|authorization|cookie)"
+)
 
 
 def _mask_credentials(text: str) -> str:
@@ -47,6 +51,8 @@ def _mask_credentials(text: str) -> str:
             lambda m: m.group(1) + REDACTED + ":" + REDACTED + "@",
             text,
         )
+    if not _CREDENTIAL_FAST_GATE_RE.search(text):
+        return text
     text = _HEADER_RE.sub(lambda m: m.group(1) + ": " + REDACTED, text)
 
     def replace(match):
@@ -362,6 +368,15 @@ def mask_sensitive(text: str) -> str:
             else:
                 start = next_brace if next_brace < next_bracket else next_bracket
 
+            # Fast-skip bracketed log tags like [ERROR], [GET], [http://...], [pool-1]
+            if text[start] == "[":
+                idx = start + 1
+                while idx < text_len and text[idx] in " \t\r\n":
+                    idx += 1
+                if idx >= text_len or text[idx] not in '{["-0123456789tfn]':
+                    pos = start + 1
+                    continue
+
             attempts += 1
             try:
                 obj, end = _JSON_DECODER.raw_decode(text, start)
@@ -370,6 +385,11 @@ def mask_sensitive(text: str) -> str:
                 continue
 
             if not isinstance(obj, (dict, list)):
+                pos = end
+                continue
+            if isinstance(obj, list) and not any(
+                isinstance(x, (dict, list, str)) for x in obj
+            ):
                 pos = end
                 continue
 

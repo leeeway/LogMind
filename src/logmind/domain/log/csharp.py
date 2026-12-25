@@ -3,9 +3,10 @@
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 _EXCEPTION = re.compile(
-    r"(?<![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_.])"
     r"((?:[A-Za-z_][A-Za-z0-9_]*\.)+"
     r"(?:Exception|Error|Fault|Throwable|[A-Z][A-Za-z0-9_+]*?(?:Exception|Error|Fault|Throwable))"
     r"|[A-Z][A-Za-z0-9_+]+(?:Exception|Error|Fault|Throwable))"
@@ -87,15 +88,16 @@ class DotnetEvent:
         )
 
 
-def parse_dotnet(message: str) -> DotnetEvent:
-    text = message if isinstance(message, str) else ""
+@lru_cache(maxsize=4096)
+def _parse_dotnet_cached(text: str) -> DotnetEvent:
     payload = None
     prefix_match = _PREFIX.match(text)
     header_level = prefix_match.group(1).upper() if prefix_match else ""
     header_logger = prefix_match.group(2).strip() if prefix_match else ""
-    # A log prefix may precede a JSON object; decoding tolerates trailing text.
-    start = text.find("{")
-    if start >= 0:
+    # A log prefix may precede a JSON object; only attempt JSON decode when
+    # '{' appears near the header and a "content" field is present.
+    start = text.find("{", 0, 512)
+    if start >= 0 and '"content"' in text:
         try:
             obj, _ = json.JSONDecoder().raw_decode(text[start:])
             if isinstance(obj, dict) and isinstance(obj.get("content"), str):
@@ -105,7 +107,11 @@ def parse_dotnet(message: str) -> DotnetEvent:
     level = str(payload.get("level", "")).upper() if payload else header_level
     method = str(payload.get("methodName") or "") if payload else ""
     content = payload["content"] if payload else _PREFIX.sub("", text, count=1)
-    frames = tuple(dict.fromkeys(_FRAME.findall(content)))
+    # Bound regex scanning on huge (>8KB) stack traces while preserving head & tail frames
+    scan_content = (
+        content if len(content) <= 8192 else f"{content[:5120]}\n{content[-2048:]}"
+    )
+    frames = tuple(dict.fromkeys(_FRAME.findall(scan_content)))
     if not method:
         method = next(
             (f for f in frames if not f.startswith(("System.", "Microsoft.", "Newtonsoft."))), ""
@@ -113,7 +119,7 @@ def parse_dotnet(message: str) -> DotnetEvent:
     if not method and header_logger and header_logger != "LogModule" and "." in header_logger:
         method = header_logger
     found_exceptions = [
-        e for e in _EXCEPTION.findall(content) if _is_valid_exception_token(e)
+        e for e in _EXCEPTION.findall(scan_content) if _is_valid_exception_token(e)
     ]
     if not found_exceptions and level in {"ERROR", "FATAL", "CRITICAL"}:
         if "超时时间已到" in content or "在操作完成之前超时时间已过或服务器未响应" in content:
@@ -127,9 +133,18 @@ def parse_dotnet(message: str) -> DotnetEvent:
         or any(e.startswith(_DOTNET_PREFIXES) for e in exceptions)
         or any(f.startswith(_DOTNET_PREFIXES) for f in frames)
         or (header_logger and (header_logger == "LogModule" or header_logger.startswith(_DOTNET_PREFIXES) or header_logger.endswith("OnException")))
-        or re.search(r"\.cs:line\s+\d+", content)
+        or ".cs:line " in scan_content
     )
     return DotnetEvent(rendered, level, method, exceptions, frames, is_dotnet)
+
+
+def parse_dotnet(message: str) -> DotnetEvent:
+    text = message if isinstance(message, str) else ""
+    if not text:
+        return DotnetEvent("")
+    if len(text) <= 32768:
+        return _parse_dotnet_cached(text)
+    return _parse_dotnet_cached(f"{text[:16384]}\n{text[-8192:]}")
 
 
 def normalized_fault(message: str) -> str:

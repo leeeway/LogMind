@@ -80,6 +80,10 @@ _FRAMEWORK_STACK_PREFIXES = (
     "org.apache.tomcat.",
     "org.apache.coyote.",
     "org.apache.commons.",
+    "org.aspectj.",
+    "feign.",
+    "com.netflix.",
+    "reactor.",
     "io.netty.",
     "org.eclipse.jetty.",
     "java.lang.reflect.",
@@ -110,7 +114,9 @@ def _fold_stack_trace(msg: str, max_consecutive_framework: int = 2) -> str:
     - All 'Caused by:' / 'Inner Exception' headers and their top frames
     - The bottom entry point
     """
-    if "\n" not in msg or not any(k in msg for k in (" at ", "   at ", "Caused by:", "Traceback")):
+    if "\n" not in msg or not any(
+        k in msg for k in ("\tat ", " at ", "Caused by:", "Traceback")
+    ):
         return msg
 
     lines = msg.split("\n")
@@ -319,14 +325,15 @@ class LogPreprocessStage(PipelineStage):
 
         lines = []
         selected_evidence = []
+        resolved_lang = detected_language or (ctx.language if ctx.language not in {"auto", "other", ""} else None)
         for log in sampled_logs:
             ts = log.get("@timestamp", "")
             level = self._extract_level(log)
             raw_msg = self._extract_message(log)
             folded_msg = _fold_stack_trace(raw_msg)
             msg = mask_sensitive(folded_msg)
-            item = evidence(log, self._detect_language([log]))
             dedup_key = key_by_log_id.get(id(log)) or self._make_dedup_key(raw_msg)
+            item = evidence(log, resolved_lang, precomputed_key=dedup_key)
             group_info = groups.get(dedup_key)
             if group_info:
                 item.update(group_info)
@@ -397,6 +404,29 @@ class LogPreprocessStage(PipelineStage):
         return ctx
 
     def _merge_stack_traces(self, logs: list[dict]) -> list[dict]:
+        """
+        Merge unmerged multi-line stack traces within each instance stream.
+        Fast-paths batches where Filebeat has already multiline-merged stack traces
+        or where every entry begins with a timestamp prefix.
+        """
+        if len(logs) <= 1:
+            return logs
+
+        # Fast-path: if no log line looks like a bare stack continuation or Python tail,
+        # skip per-stream sorting, regex request_id extraction, and dict copying.
+        has_continuation_candidate = False
+        for log in logs:
+            raw_val = log.get("message")
+            if not isinstance(raw_val, str):
+                has_continuation_candidate = True
+                break
+            if not _DEDUP_TIMESTAMP_PREFIX_RE.match(raw_val) and (
+                raw_val.startswith(("\t", "  ")) or self._is_stack_trace_line(raw_val)
+            ):
+                has_continuation_candidate = True
+                break
+        if not has_continuation_candidate:
+            return logs
         """Assemble only same-stream, non-conflicting events in capture order."""
         from datetime import datetime
 

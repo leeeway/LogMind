@@ -294,3 +294,120 @@ async def test_manual_language_not_overridden_and_conflict_visible(
     assert ctx.language == expected
     assert ctx.log_metadata["language_conflict"] == (configured == "java")
     assert ctx.log_metadata["event_evidence"][0]["exceptions"] == ["System.NullReferenceException"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_java_feign_stacks_with_account_param_collapse_fast(monkeypatch):
+    monkeypatch.setattr(
+        "logmind.domain.analysis.adaptive_sampler.compute_adaptive_budget", lambda **kwargs: 20
+    )
+    frames = "\n".join(
+        [
+            "\tat feign.ReflectiveFeign$FeignInvocationHandler.invoke(ReflectiveFeign.java:100)",
+            "\tat com.example.account.RealNameService.sync(RealNameService.java:631)",
+            *[
+                f"\tat org.springframework.aop.framework.ReflectiveMethodInvocation.proceed(ReflectiveMethodInvocation.java:{100 + j})"
+                for j in range(40)
+            ],
+            "\tat sun.reflect.GeneratedMethodAccessor42.invoke(Unknown Source)",
+        ]
+    )
+    raw_logs = [
+        {
+            "@timestamp": f"2026-12-25T05:35:{i % 60:02d}.000Z",
+            "gy": {"domain": "register-service.example.com", "filetype": "error.log"},
+            "message": (
+                f"[2026-12-25 13:35:{i % 60:02d}.123] [pool-1-thread-{i % 4}] [ERROR] "
+                f"feign.FeignException$InternalServerError: [500] during [GET] to "
+                f"[http://internal-gw:8081/check?account=user{i:05d}]\n"
+                + frames.replace("Accessor42", f"Accessor{i % 20}")
+            ),
+        }
+        for i in range(100)
+    ]
+    ctx = PipelineContext(
+        tenant_id="t",
+        task_id="task-dedup",
+        business_line_id="b",
+        language="java",
+        raw_logs=raw_logs,
+        log_count=len(raw_logs),
+    )
+    await LogPreprocessStage().execute(ctx)
+    assert ctx.log_metadata["deduped_count"] == 1
+    assert ctx.log_metadata["duplicate_occurrences"] == 99
+    assert ctx.log_metadata["event_evidence"][0]["count"] == 100
+    assert "[occurrences:100]" in ctx.processed_logs
+
+
+@pytest.mark.asyncio
+async def test_high_volume_concrete_fault_escalates_warning_to_critical():
+    from logmind.domain.analysis.stages.result_parse import ResultParseStage
+
+    ai_json = json.dumps(
+        [
+            {
+                "result_type": "root_cause",
+                "severity": "warning",
+                "confidence_score": 0.95,
+                "content": "调用内部网关 /check 返回 HTTP 500，触发 FeignException.InternalServerError。",
+                "source_log_refs": ["2026-12-25T05:35:00Z"],
+            }
+        ],
+        ensure_ascii=False,
+    )
+
+    high_ctx = PipelineContext(
+        tenant_id="t",
+        task_id="task-high",
+        business_line_id="b",
+        log_count=5500,
+        has_stack_traces=True,
+        ai_response=ai_json,
+        log_metadata={
+            "actionable_level_count": 5500,
+            "event_evidence": [{"count": 5500, "exceptions": ["feign.FeignException"]}],
+        },
+    )
+    await ResultParseStage().execute(high_ctx)
+    assert high_ctx.analysis_results[0]["severity"] == "critical"
+
+    low_ctx = PipelineContext(
+        tenant_id="t",
+        task_id="task-low",
+        business_line_id="b",
+        log_count=10,
+        has_stack_traces=True,
+        ai_response=ai_json,
+        log_metadata={
+            "actionable_level_count": 10,
+            "event_evidence": [{"count": 10, "exceptions": ["feign.FeignException"]}],
+        },
+    )
+    await ResultParseStage().execute(low_ctx)
+    assert low_ctx.analysis_results[0]["severity"] == "warning"
+
+
+def test_log_preprocess_failure_builds_raw_fallback_summary():
+    from logmind.core.exceptions import PipelineError
+    from logmind.domain.analysis.tasks import _should_send_plain_error_fallback
+
+    ctx = PipelineContext(
+        tenant_id="t",
+        task_id="task-fallback",
+        business_line_id="b",
+        log_count=6000,
+        processed_logs="",
+        raw_logs=[
+            {
+                "message": (
+                    "[2026-12-25 15:40:00.123] [ERROR] feign.FeignException$InternalServerError: "
+                    "[500 Internal Server Error] during [POST] to [http://upstream.example.com/api/query]\n"
+                    "\tat com.example.Service.query(Service.java:102)"
+                )
+            }
+        ],
+    )
+    exc = PipelineError("log_preprocess", RuntimeError("SoftTimeLimitExceeded()"))
+    assert _should_send_plain_error_fallback(ctx, exc) is True
+    assert "FeignException$InternalServerError" in ctx.processed_logs

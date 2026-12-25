@@ -324,6 +324,55 @@ class ResultParseStage(PipelineStage):
                         categories=[n["category"] for n in all_noise_classifications],
                     )
 
+            # High-volume concrete outage safeguard: when a confirmed, non-noise
+            # exception/stack-trace fault occurs hundreds/thousands of times in a
+            # single window, do not allow a conservative "warning"/"error" label
+            # to be silently swallowed by the critical-only notification gate.
+            if not ctx.log_metadata.get("noise_classification"):
+                event_evidence = ctx.log_metadata.get("event_evidence") or []
+                max_event_count = max(
+                    (int(ev.get("count", 0) or 0) for ev in event_evidence if isinstance(ev, dict)),
+                    default=0,
+                )
+                has_concrete_fault = bool(
+                    ctx.has_stack_traces
+                    or any(
+                        isinstance(ev, dict) and ev.get("exceptions")
+                        for ev in event_evidence
+                    )
+                )
+                actionable_error_count = int(
+                    ctx.log_metadata.get("actionable_level_count", ctx.log_count) or 0
+                )
+                is_massive_outage = has_concrete_fault and (
+                    max_event_count >= 500
+                    or (ctx.is_core_path and actionable_error_count >= 1000)
+                )
+                if is_massive_outage:
+                    for res in ctx.analysis_results:
+                        if (
+                            res.get("alertable") is True
+                            and res.get("result_type") in {"anomaly", "root_cause"}
+                            and res.get("severity") in {"warning", "error"}
+                        ):
+                            orig_sev = res["severity"]
+                            res["severity"] = "critical"
+                            try:
+                                sdata = json.loads(res.get("structured_data") or "{}")
+                                if isinstance(sdata, dict):
+                                    sdata["severity"] = "critical"
+                                    sdata["escalated_from"] = orig_sev
+                                    res["structured_data"] = json.dumps(sdata, ensure_ascii=False)
+                            except json.JSONDecodeError:
+                                pass
+                            logger.warning(
+                                "result_severity_escalated_high_volume_fault",
+                                task_id=ctx.task_id,
+                                original_severity=orig_sev,
+                                max_event_count=max_event_count,
+                                actionable_error_count=actionable_error_count,
+                            )
+
             if not ctx.analysis_results:
                 logger.warning("result_parse_empty_fallback", task_id=ctx.task_id)
                 summary_text = (

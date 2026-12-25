@@ -15,12 +15,25 @@ _THREAD = re.compile(
 )
 _CONTEXT = re.compile(r"^\[[^\]\n]*\b(?:request_?id|trace_?id|span_?id)=[^\]\n]*\]\s*", re.I)
 _VOLATILE = re.compile(
-    r"""(?i)(?<![\w])(["']?(?:request_?id|trace_?id|span_?id|correlation_?id|(?:owner_)?user_?id|merchant_?id|order_?id|task_?id|canvas_?id|client_?ip|object_?key|storage_?key|logTime|timestamp)["']?\s*[:=]\s*)"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}]+)"""
+    r"""(?i)(?<![\w])(["']?(?:request_?id|trace_?id|span_?id|correlation_?id|(?:owner_)?user_?id|account|user_?name|merchant_?id|order_?id|task_?id|canvas_?id|client_?ip|object_?key|storage_?key|logTime|timestamp)["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;\]}]+)"""
 )
 _ENVELOPE = re.compile(
     r"^\[[^\]\n]+\]\s*\[(?:ERROR|WARN|WARNING|FATAL|CRITICAL|UNKNOWN|INFO|DEBUG)\](?:\s*\[(?:domain:|host:|branch:|occurrences:)[^\]]*\])*\s*"
 )
+_SPACED_TRACE_ID_RE = re.compile(r"(?i)(\b(?:request|trace|span|correlation)\s+id\s*[:=]\s*)[^\s,;\]}]+")
+_FILE_NAME_RE = re.compile(r"(?i)(\bfile_?name\s*[:=]\s*)[^\s,;\]}]+")
+_OBJECT_KEY_RE = re.compile(r"(?i)(\bkey\s*[:=]\s*)[^\s,;\]}]*/[^\s,;\]}]+")
+_CN_ORDER_ID_RE = re.compile(r"((?:订单号|流水号|交易号|商户单号)\s*[：:=]\s*)[\w-]+")
+_METRIC_NUM_RE = re.compile(r"(?i)(\b(?:count|duration(?:_?ms)?|elapsed(?:_?ms)?|max_execution_time)\s*[:=]\s*)\d+(?:\.\d+)?")
+_SHARD_TABLE_RE = re.compile(r"(?i)(\btable\s*[:=]\s*[\w.-]+_shard_)\d+")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IP_PORT_ARROW_RE = re.compile(r"(<ip>):\d+(?=->)")
+_GOROUTINE_RE = re.compile(r"\bgoroutine\s+\d+")
+_SRC_LINE_RE = re.compile(r"(\.(?:go|cs|java|py)):\d+\b")
+_PY_FILE_LINE_RE = re.compile(r'(File\s+"[^"\n]+",\s+line)\s+\d+')
+_JVM_GENERATED_ACCESSOR_RE = re.compile(r"\bGenerated(?:Method|Constructor|SerializationConstructor)Accessor\d+\b")
+_HORIZONTAL_WS_RE = re.compile(r"[ \t]+")
 
 
 def normalize_message(message: str) -> str:
@@ -31,45 +44,30 @@ def normalize_message(message: str) -> str:
     text = _THREAD.sub("", text)
     text = _CONTEXT.sub("", text)
     text = parse_dotnet(text).message
+    if len(text) > 4096:
+        from logmind.domain.analysis.stages.log_preprocess import _fold_stack_trace
+
+        text = _fold_stack_trace(text)
     # Normalize identifiers before masking, so partial PII masks cannot alter
     # identity. Never normalize unlabelled numbers/status codes/SQL codes.
     text = _VOLATILE.sub(lambda m: m.group(1) + "<id>", text)
-    text = re.sub(
-        r"(?i)(\b(?:request|trace|span|correlation)\s+id\s*[:=]\s*)[^\s,;\]}]+",
-        r"\1<id>",
-        text,
-    )
-    text = re.sub(
-        r"(?i)(\bfile_?name\s*[:=]\s*)[^\s,;\]}]+",
-        lambda m: m.group(1) + "<file>" + _file_suffix(m.group(0)),
-        text,
-    )
-    text = re.sub(
-        r"(?i)(\bkey\s*[:=]\s*)[^\s,;\]}]*/[^\s,;\]}]+",
-        lambda m: m.group(1) + "<object>" + _file_suffix(m.group(0)),
-        text,
-    )
-    text = re.sub(
-        r"((?:订单号|流水号|交易号|商户单号)\s*[：:=]\s*)[\w-]+",
-        r"\1<id>",
-        text,
-    )
-    text = re.sub(
-        r"(?i)(\b(?:count|duration(?:_?ms)?|elapsed(?:_?ms)?|max_execution_time)\s*[:=]\s*)\d+(?:\.\d+)?",
-        r"\1<n>",
-        text,
-    )
-    text = re.sub(r"(?i)(\btable\s*[:=]\s*[\w.-]+_shard_)\d+", r"\1<n>", text)
+    text = _SPACED_TRACE_ID_RE.sub(r"\1<id>", text)
+    text = _FILE_NAME_RE.sub(lambda m: m.group(1) + "<file>" + _file_suffix(m.group(0)), text)
+    text = _OBJECT_KEY_RE.sub(lambda m: m.group(1) + "<object>" + _file_suffix(m.group(0)), text)
+    text = _CN_ORDER_ID_RE.sub(r"\1<id>", text)
+    text = _METRIC_NUM_RE.sub(r"\1<n>", text)
+    text = _SHARD_TABLE_RE.sub(r"\1<n>", text)
     # The endpoint port and surrounding exception remain diagnostic; host
     # addresses are evidence metadata, not semantic event identity.
-    text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>", text)
-    text = re.sub(r"(<ip>):\d+(?=->)", r"\1:<port>", text)
-    text = re.sub(r"\bgoroutine\s+\d+", "goroutine <id>", text)
-    text = re.sub(r"(\.(?:go|cs|java|py)):\d+\b", r"\1:<line>", text)
-    text = re.sub(r'(File\s+"[^"\n]+",\s+line)\s+\d+', r"\1 <line>", text)
+    text = _IPV4_RE.sub("<ip>", text)
+    text = _IP_PORT_ARROW_RE.sub(r"\1:<port>", text)
+    text = _GOROUTINE_RE.sub("goroutine <id>", text)
+    text = _SRC_LINE_RE.sub(r"\1:<line>", text)
+    text = _PY_FILE_LINE_RE.sub(r"\1 <line>", text)
+    text = _JVM_GENERATED_ACCESSOR_RE.sub("GeneratedAccessor<n>", text)
     text = mask_sensitive(text)
     # Preserve full stack and trailing error details. Whitespace only is benign.
-    return re.sub(r"[ \t]+", " ", text).strip()
+    return _HORIZONTAL_WS_RE.sub(" ", text).strip()
 
 
 def _file_suffix(value: str) -> str:
@@ -147,22 +145,23 @@ class EventEvidence:
     source: dict
 
 
-def evidence(source: dict, language: str | None = None) -> dict:
+def evidence(source: dict, language: str | None = None, precomputed_key: str | None = None) -> dict:
     from logmind.domain.log.service import LogService
 
     message = LogService._extract_message(source)
     event = parse_dotnet(message)
+    scan_msg = message if len(message) <= 8192 else message[:8192]
     return asdict(
         EventEvidence(
-            key=event_key(message),
+            key=precomputed_key or event_key(message),
             level=LogService._extract_level(source),
             exceptions=list(event.exceptions)[:20],
             methods=list(event.frames)[:20] or ([event.method] if event.method else []),
             status_codes=re.findall(
-                r"(?i)\b(?:status|status_code|http_status)\s*[:=]\s*(\d{3})", message
+                r"(?i)\b(?:status|status_code|http_status)\s*[:=]\s*(\d{3})", scan_msg
             ),
             error_codes=re.findall(
-                r"(?i)\b(?:sqlstate|error_?code|errno)\s*[:=]\s*([\w-]+)", message
+                r"(?i)\b(?:sqlstate|error_?code|errno)\s*[:=]\s*([\w-]+)", scan_msg
             ),
             language=language,
             source=metadata(source),

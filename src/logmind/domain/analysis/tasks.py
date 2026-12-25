@@ -1428,13 +1428,44 @@ async def _send_pipeline_error_notification(ctx, error_message: str, webhook_url
         logger.error("pipeline_error_notification_failed", error=str(e))
 
 
+def _build_raw_fallback_summary(raw_logs: list[dict], max_items: int = 20) -> str:
+    """Build a bounded, sanitized fallback log summary directly from raw_logs."""
+    from logmind.domain.analysis.sensitive_masker import mask_sensitive
+
+    lines: list[str] = []
+    for log in (raw_logs or [])[:max_items]:
+        if not isinstance(log, dict):
+            continue
+        raw_msg = ""
+        for field in ("message", "msg", "log", "content"):
+            val = log.get(field)
+            if isinstance(val, str) and val.strip():
+                raw_msg = val.strip()
+                break
+        if not raw_msg:
+            continue
+        # Keep first two non-empty lines (usually header + exception class/message)
+        msg_lines = [ln.strip() for ln in raw_msg.split("\n") if ln.strip()][:2]
+        snippet = " | ".join(msg_lines)[:320]
+        lines.append(mask_sensitive(snippet))
+    return "\n".join(lines)
+
+
 def _should_send_plain_error_fallback(ctx, exc: Exception) -> bool:
     """
     Decide whether an AI pipeline failure should degrade to a normal error alert.
 
-    Only do this when we already have usable preprocessed logs and the failure
-    happened in the AI/post-AI portion of the pipeline.
+    Only do this when we already have usable preprocessed logs (or raw logs
+    when log_preprocess itself timed out/failed) and high-confidence fault evidence.
     """
+    if (
+        not (ctx.processed_logs or "").strip()
+        and getattr(ctx, "raw_logs", None)
+        and isinstance(exc, PipelineError)
+        and (getattr(exc, "detail", {}) or {}).get("stage") == "log_preprocess"
+    ):
+        ctx.processed_logs = _build_raw_fallback_summary(ctx.raw_logs)
+
     normalized_summary = _normalize_error_summary(ctx.processed_logs)
     normalized_summary, _ = _filter_direct_notification_noise(normalized_summary)
     if ctx.log_count <= 0 or not _is_meaningful_error_summary(normalized_summary):
@@ -1448,7 +1479,7 @@ def _should_send_plain_error_fallback(ctx, exc: Exception) -> bool:
     if isinstance(exc, PipelineError):
         detail = getattr(exc, "detail", {}) or {}
         failed_stage = detail.get("stage", "")
-        if failed_stage in {"prompt_build", "ai_inference", "result_parse", "persist"}:
+        if failed_stage in {"log_preprocess", "prompt_build", "ai_inference", "result_parse", "persist"}:
             return True
 
         error_text = str(detail.get("error", "")).lower()
