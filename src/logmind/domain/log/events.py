@@ -81,7 +81,12 @@ def event_key(message: str) -> str:
 
 def is_concrete_fault(message: str) -> bool:
     """Require an exception plus stack/method evidence; a level word is insufficient."""
+    from logmind.domain.log.business_noise import classify_line
+
     scan = message.replace("\\n", "\n").replace('\\"', '"')
+    is_noise, noise_rule = classify_line(scan)
+    if is_noise and noise_rule and noise_rule.get("force"):
+        return False
     event = parse_dotnet(scan)
     if event.concrete_fault:
         return True

@@ -368,6 +368,10 @@ class TestClassifyLine:
                 "client_invalid_request",
             ),
             (
+                "[ERROR] org.springframework.web.server.ResponseStatusException: 404 NOT_FOUND\n\tat org.springframework.web.reactive.resource.ResourceWebHandler.lambda$handle$1(ResourceWebHandler.java:395)",
+                "client_invalid_request",
+            ),
+            (
                 "[WARN] 会话模式切换同步协议分发失败, scene:online-conversation-end | CONN_1005\njava.lang.IllegalStateException: 结束提示持久化失败\n\tat sc.connection.core.protocol.capability.MessageBootstrapService.handleBootstrapPersistenceFailure(MessageBootstrapService.java:441)",
                 "connector_degrade_flow",
             ),
@@ -380,6 +384,14 @@ class TestClassifyLine:
             is_noise, rule = classify_line(line)
             assert is_noise is True, f"Expected noise for: {line[:60]}"
             assert rule["category"] == expected_cat
+
+        from logmind.domain.log.events import is_concrete_fault
+
+        webflux_404 = (
+            "[ERROR] org.springframework.web.server.ResponseStatusException: 404 NOT_FOUND\n"
+            "\tat org.springframework.web.reactive.resource.ResourceWebHandler.lambda$handle$1(ResourceWebHandler.java:395)"
+        )
+        assert is_concrete_fault(webflux_404) is False
 
     def test_learned_rules(self):
         """Test AI-learned noise rules."""

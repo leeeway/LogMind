@@ -121,6 +121,10 @@ STATIC_NOISE_PATTERNS: list[dict] = [
     {"pattern": "HttpRequestMethodNotSupportedException", "category": "client_invalid_request",
      "reason": "HTTP请求方法不被接口支持属于客户端非法调用或扫描请求",
      "force": True},
+    {"pattern": "ResponseStatusException: 404 NOT_FOUND", "category": "client_invalid_request",
+     "reason": "Spring WebFlux/Gateway 未匹配静态或路由资源的404属于外部扫描或无效路径请求",
+     "requires_additional": ["ResourceWebHandler", "No static resource", "No matching handler"],
+     "force": True},
 
     # ── 业务校验/参数校验 ──────────────────────────────────
     {"pattern": "余额不足", "category": "biz_validation", "reason": "余额校验属于正常业务逻辑"},
