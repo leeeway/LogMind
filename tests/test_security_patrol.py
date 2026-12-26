@@ -218,16 +218,91 @@ async def test_service_run_patrol_and_cooldown_dedup(monkeypatch):
     )
 
     svc = SecurityPatrolService()
+
+    class _FakeHttpResponse:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+        content = b'{"account":"zzzzzzzzz","email":"leak@example.com"}'
+
+    class _FakeBaseResponse:
+        status_code = 404
+        headers = {"content-type": "text/plain"}
+        content = b"Not Found"
+
+    fake_http = MagicMock()
+    fake_http.get = AsyncMock(
+        side_effect=[
+            _FakeHttpResponse(),
+            _FakeBaseResponse(),
+        ]
+    )
+
     first, _, _ = await svc.run_patrol(
-        window_minutes=5, es_client=es, mark_cooldown=True
+        window_minutes=5, es_client=es, mark_cooldown=True, http_client=fake_http
     )
     assert len(first) == 2
     assert all(f.priority == "P0" for f in first)
 
     second, _, _ = await svc.run_patrol(
-        window_minutes=5, es_client=es, mark_cooldown=True
+        window_minutes=5, es_client=es, mark_cooldown=True, http_client=fake_http
     )
     assert second == []
+
+
+@pytest.mark.asyncio
+async def test_live_verify_suppresses_spa_html_and_auth_stub_while_confirming_real_leak(monkeypatch):
+    store: dict[str, str] = {}
+
+    class _FakeRedis:
+        async def get(self, key):
+            return store.get(key)
+
+        async def setex(self, key, _ttl, val):
+            store[key] = val
+            return True
+
+    monkeypatch.setattr("logmind.core.redis.get_redis_client", lambda: _FakeRedis())
+    svc = SecurityPatrolService()
+
+    class _Resp:
+        def __init__(self, status_code: int, ct: str, body: bytes):
+            self.status_code = status_code
+            self.headers = {"content-type": ct}
+            self.content = body
+
+    # 1. SPA HTML fallback (www.example.com/.env returning <!doctype html> 1218B) -> suppressed
+    spa_client = MagicMock()
+    spa_client.get = AsyncMock(
+        return_value=_Resp(200, "text/html", b"<!doctype html><html><title>Home</title></html>")
+    )
+    ok_spa, reason_spa = await svc._verify_live_exposure("www.example.com", "/.env", http_client=spa_client)
+    assert ok_spa is False
+    assert reason_spa == "html_spa_fallback"
+
+    # 2. Global auth-rejection JSON matching nonexistent baseline -> suppressed
+    stub_body = b'{"status":"sign_error","message":"appId required","data":null}'
+    stub_client = MagicMock()
+    stub_client.get = AsyncMock(
+        side_effect=[
+            _Resp(200, "application/json", stub_body),
+            _Resp(200, "application/json", stub_body),
+        ]
+    )
+    ok_stub, reason_stub = await svc._verify_live_exposure("api.example.com", "/actuator/env", http_client=stub_client)
+    assert ok_stub is False
+    assert reason_stub == "matches_nonexistent_baseline"
+
+    # 3. Genuine /.env leak differing from 404 baseline -> confirmed True
+    leak_client = MagicMock()
+    leak_client.get = AsyncMock(
+        side_effect=[
+            _Resp(200, "text/plain", b"DB_PASSWORD=supersecret\nREDIS_URL=redis://internal:6379/0\n"),
+            _Resp(404, "text/plain", b"Not Found"),
+        ]
+    )
+    ok_leak, reason_leak = await svc._verify_live_exposure("leak.example.com", "/.env", http_client=leak_client)
+    assert ok_leak is True
+    assert reason_leak.startswith("verified_200_")
 
 
 @pytest.mark.asyncio

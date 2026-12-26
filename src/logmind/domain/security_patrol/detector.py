@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import ipaddress
+import re
 from typing import Any
+
+import httpx
 
 from logmind.core.config import Settings, get_settings
 from logmind.core.logging import get_logger
@@ -22,6 +26,10 @@ logger = get_logger(__name__)
 
 _BLOCKED_IP_SET_KEY = "logmind:security_patrol:blocked_ips"
 _DEDUP_KEY_PREFIX = "logmind:security_patrol:dedup:"
+_VERIFY_CACHE_PREFIX = "logmind:security_patrol:live_verify:"
+_HTML_ALLOWED_DOC_PATHS = ("/swagger-ui", "/doc.html", "/druid")
+_VERIFY_NONEXISTENT_PATH = "/__logmind_nonexistent_probe_404__"
+_SAFE_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$")
 
 _BASE_INGRESS_TERMS = (
     '"/actuator"',
@@ -370,12 +378,153 @@ class SecurityPatrolService:
             )
         return findings
 
+    async def _verify_live_exposure(
+        self,
+        domain: str,
+        path: str,
+        *,
+        http_client: Any | None = None,
+        cache_ttl_seconds: int = 3600,
+    ) -> tuple[bool, str]:
+        """Read-only live verification to eliminate SPA HTML & auth-stub false positives.
+
+        Compares ``GET https://<domain><path>`` against a nonexistent baseline path on
+        the same host. Cached in Redis for 1 hour per ``(domain, path)``.
+        """
+        clean_domain = (domain or "").strip().lower()
+        clean_path = (path or "/").strip()
+        if not clean_path.startswith("/"):
+            clean_path = f"/{clean_path}"
+
+        # Never probe bare/catch-all/IP/internal hosts
+        if not clean_domain or not _SAFE_HOST_RE.match(clean_domain):
+            return True, "skip_unverifiable_host"
+        try:
+            ipaddress.ip_address(clean_domain)
+            return True, "skip_ip_host"
+        except ValueError:
+            pass
+
+        cache_key = f"{_VERIFY_CACHE_PREFIX}{clean_domain}:{clean_path}"
+        redis = None
+        try:
+            from logmind.core.redis import get_redis_client
+
+            redis = get_redis_client()
+            cached = await redis.get(cache_key)
+            if cached:
+                val = cached.decode("utf-8") if isinstance(cached, bytes) else str(cached)
+                if val.startswith("false:"):
+                    return False, val[6:]
+                if val.startswith("true:"):
+                    return True, val[5:]
+        except Exception:
+            redis = None
+
+        async def _probe(client: Any) -> tuple[bool, str]:
+            r_target = None
+            scheme = "https"
+            for candidate_scheme in ("https", "http"):
+                try:
+                    r_target = await client.get(f"{candidate_scheme}://{clean_domain}{clean_path}")
+                    scheme = candidate_scheme
+                    break
+                except Exception:
+                    continue
+            if r_target is None:
+                return True, "verify_unreachable"
+
+            if r_target.status_code != 200:
+                return False, f"live_status_{r_target.status_code}"
+
+            ct = (r_target.headers.get("content-type") or "").lower()
+            body_bytes = r_target.content or b""
+            body_head = body_bytes[:256].decode("utf-8", errors="ignore").lstrip().lower()
+            allow_html = any(tok in clean_path.lower() for tok in _HTML_ALLOWED_DOC_PATHS)
+
+            if not allow_html and (
+                "text/html" in ct or body_head.startswith(("<!doctype html", "<html"))
+            ):
+                return False, "html_spa_fallback"
+
+            # Compare against a nonexistent baseline path on the same host
+            try:
+                r_base = await client.get(f"{scheme}://{clean_domain}{_VERIFY_NONEXISTENT_PATH}")
+                if r_base.status_code == 200:
+                    base_bytes = r_base.content or b""
+                    base_ct = (r_base.headers.get("content-type") or "").lower()
+                    if body_bytes.strip() == base_bytes.strip():
+                        return False, "matches_nonexistent_baseline"
+                    if (
+                        ct.split(";")[0] == base_ct.split(";")[0]
+                        and abs(len(body_bytes) - len(base_bytes)) <= 24
+                    ):
+                        return False, "similar_to_nonexistent_baseline"
+            except Exception:
+                pass
+
+            return True, f"verified_200_{len(body_bytes)}B"
+
+        if http_client is not None:
+            is_real, reason = await _probe(http_client)
+        else:
+            async with httpx.AsyncClient(
+                timeout=4.0,
+                follow_redirects=False,
+                verify=False,
+                headers={"User-Agent": "LogMind-SecurityPatrol-Verify/1.0"},
+            ) as client:
+                is_real, reason = await _probe(client)
+
+        if redis is not None and reason != "verify_unreachable":
+            try:
+                prefix = "true:" if is_real else "false:"
+                await redis.setex(cache_key, cache_ttl_seconds, f"{prefix}{reason}")
+            except Exception:
+                pass
+        return is_real, reason
+
+    async def _filter_verified_exposures(
+        self,
+        findings: list[SecurityFinding],
+        *,
+        http_client: Any | None = None,
+    ) -> list[SecurityFinding]:
+        """Drop sensitive_exposure / financial_doc_exposure findings that fail live verification."""
+        verified: list[SecurityFinding] = []
+        for f in findings:
+            if f.rule_id not in {"sensitive_exposure", "financial_doc_exposure"}:
+                verified.append(f)
+                continue
+            domain = f.domains[0] if f.domains else ""
+            raw_sample = f.sample_paths[0] if f.sample_paths else ""
+            parts = raw_sample.split(None, 1)
+            path = parts[1] if len(parts) == 2 else raw_sample
+            if not domain or not path:
+                verified.append(f)
+                continue
+            is_real, reason = await self._verify_live_exposure(
+                domain, path, http_client=http_client
+            )
+            if not is_real:
+                logger.info(
+                    "security_patrol_exposure_suppressed_by_live_verify",
+                    domain=domain,
+                    path=path,
+                    attacker_ip=f.attacker_ip,
+                    reason=reason,
+                )
+                continue
+            verified.append(f)
+        return verified
+
     async def run_patrol(
         self,
         window_minutes: int | None = None,
         es_client: Any | None = None,
         now: datetime | None = None,
         mark_cooldown: bool = False,
+        http_client: Any | None = None,
     ) -> tuple[list[SecurityFinding], datetime, datetime]:
         """Run one security patrol window and return uncooled findings."""
         settings = get_settings()
@@ -474,6 +623,11 @@ class SecurityPatrolService:
             for tf in trading_findings:
                 if tf.dedup_key not in existing_dedup:
                     findings.append(tf)
+
+        if settings.security_patrol_live_verify_enabled and findings:
+            findings = await self._filter_verified_exposures(
+                findings, http_client=http_client
+            )
 
         fresh = await self.filter_uncooled(findings)
         if mark_cooldown and fresh:
