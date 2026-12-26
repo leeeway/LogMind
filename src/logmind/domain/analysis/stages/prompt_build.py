@@ -161,6 +161,32 @@ WARN/ERROR/CRITICAL 的异常信号进行完整时序分析；不要只罗列错
         except Exception as e:
             logger.warning("business_profile_inject_failed", error=str(e))
 
+        # Inject extracted downstream failure targets (explicit blame attribution)
+        downstream_targets = ctx.log_metadata.get("downstream_targets") or []
+        if downstream_targets:
+            ds_lines = [
+                "\n\n## 下游依赖调用异常（自动识别）",
+                "日志中检测到当前服务调用以下下游依赖失败（返回 5xx/超时/连接异常）：",
+            ]
+            for idx, item in enumerate(downstream_targets[:5], 1):
+                detail_parts = []
+                if item.get("status"):
+                    detail_parts.append(f"HTTP {item['status']}")
+                if item.get("client"):
+                    detail_parts.append(item["client"])
+                if item.get("reason") and str(item["reason"]) not in " ".join(detail_parts):
+                    detail_parts.append(str(item["reason"]))
+                detail_str = f" ({', '.join(detail_parts)})" if detail_parts else ""
+                ds_lines.append(
+                    f"  {idx}. {item.get('target_label', '')}{detail_str} — 出现 {item.get('count', 1)} 次"
+                )
+            ds_lines.append(
+                "\n**归因要求**：请明确区分「当前服务自身代码故障」与「下游依赖异常导致当前服务受牵连」；"
+                "若根因来自下游 5xx/超时/非JSON错误页，必须在 content 与 root_cause 中直接点出下游目标地址"
+                "及关联到的下游报错根因（如有更深层依赖如 reginfo 等请一并指出），不要误判为当前服务自身 Bug。"
+            )
+            ctx.user_prompt = ctx.user_prompt + "\n".join(ds_lines)
+
         # Inject cross-service correlation context
         if ctx.correlated_errors:
             correlation_lines = ["\n\n## 跨服务关联异常\n以下关联服务在同一时间窗口内也出现了错误，请综合分析是否存在级联故障：\n"]
@@ -269,7 +295,7 @@ C# Windows 路径请使用正斜杠（如 D:/WebCache/file.json），避免 JSON
 
 ## .NET 堆栈异常分析指引
 - 追踪 InnerException 链，找到最内层根因异常
-- 重点关注 App.* 命名空间下的业务代码异常
+- 重点关注应用自身业务命名空间下的异常代码
 - 区分业务代码异常 vs 框架异常（System.*, Microsoft.*）
 - 对 NullReferenceException 分析可能的空引用来源
 - 关注数据库操作异常（SqlException、连接池耗尽等）
@@ -280,7 +306,7 @@ C# Windows 路径请使用正斜杠（如 D:/WebCache/file.json），避免 JSON
 
 ## Java 堆栈异常分析指引
 - 重点关注 Caused by 链，找到根因异常
-- 区分业务代码异常（com.example.* 包）和框架异常（Spring、MyBatis 等）
+- 区分项目自身业务包代码异常和框架异常（Spring、MyBatis 等）
 - 对 NullPointerException 类分析可能的空值来源
 - 合并相同异常类的多次出现，统计频率
 - 给出具体的代码修复建议（涉及的类名和方法）"""

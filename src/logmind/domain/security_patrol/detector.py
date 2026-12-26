@@ -1,0 +1,485 @@
+"""ES/Redis-backed security patrol detector and blocked-IP watchlist manager."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from logmind.core.config import Settings, get_settings
+from logmind.core.logging import get_logger
+from logmind.domain.security_patrol.rules import (
+    AccessRecord,
+    SecurityFinding,
+    _PRIVATE_IP_RE,
+    evaluate_security_events,
+    is_ip_allowlisted,
+    parse_access_hit,
+    parse_allowlist_networks,
+    parse_csv_set,
+)
+
+logger = get_logger(__name__)
+
+_BLOCKED_IP_SET_KEY = "logmind:security_patrol:blocked_ips"
+_DEDUP_KEY_PREFIX = "logmind:security_patrol:dedup:"
+
+_BASE_INGRESS_TERMS = (
+    '"/actuator"',
+    '".env"',
+    '".git"',
+    '"UNION"',
+    '"WAITFOR"',
+    '"SLEEP("',
+    '"etc/passwd"',
+    '"..;/"',
+    '"jndi:"',
+    '"captcha/validate"',
+    '"user?account="',
+    '"User?account="',
+    '"/v1/sms/send/"',
+)
+
+_BASE_NGINX_TERMS = (
+    '"UNION"',
+    '"etc/passwd"',
+    '"jndi:"',
+    '"/actuator"',
+    '"eval-stdin.php"',
+    '"config.inc.php"',
+    '"wp-login.php"',
+    '"/.env"',
+    '"/.git"',
+)
+
+
+def _lucene_or_quoted(items: frozenset[str] | list[str]) -> str:
+    return " OR ".join(f'"{item}"' for item in sorted(items) if item)
+
+
+def build_ingress_security_query(settings: Settings) -> str:
+    """Build vendor-neutral Lucene query enriched by configured domains/terms."""
+    ignored = parse_csv_set(settings.security_patrol_ignored_hosts)
+    not_prefix = "".join(f'NOT "{h}" AND ' for h in sorted(ignored))
+
+    clauses = list(_BASE_INGRESS_TERMS)
+    for term in parse_csv_set(settings.security_patrol_extra_ingress_terms, lower=False):
+        clauses.append(f'"{term}"')
+
+    ingress_fin_domains = (
+        parse_csv_set(settings.security_patrol_financial_domains)
+        & parse_csv_set(settings.security_patrol_ingress_domains)
+    ) or parse_csv_set(settings.security_patrol_ingress_domains)
+    if ingress_fin_domains:
+        dom_expr = _lucene_or_quoted(ingress_fin_domains)
+        clauses.append(
+            f"(server_name:({dom_expr}) AND "
+            '("swagger" OR "api-docs" OR "doc.html" OR "druid" OR "/transfer/" '
+            'OR "/create" OR "/change/" OR "notify" OR "callback" OR status:(400 OR 500)))'
+        )
+    return f"{not_prefix}({' OR '.join(clauses)})"
+
+
+def build_nginx_security_query(settings: Settings) -> str:
+    """Build Nginx access-log Lucene query from base exploit signatures + configured financial domains."""
+    ignored = parse_csv_set(settings.security_patrol_ignored_hosts)
+    exclusions = ['NOT "git-upload-pack"'] + [f'NOT "{h}"' for h in sorted(ignored)]
+    not_prefix = " AND ".join(exclusions) + " AND "
+
+    clauses = list(_BASE_NGINX_TERMS)
+    internal_domains = parse_csv_set(settings.security_patrol_internal_domains)
+    if internal_domains:
+        clauses.append(
+            f"(server_name:({_lucene_or_quoted(internal_domains)}) AND NOT remote_addr:10.*)"
+        )
+
+    nginx_fin_domains = (
+        parse_csv_set(settings.security_patrol_financial_domains)
+        - parse_csv_set(settings.security_patrol_ingress_domains)
+    )
+    if nginx_fin_domains:
+        clauses.append(
+            f"(server_name:({_lucene_or_quoted(nginx_fin_domains)}) AND "
+            '("swagger" OR "api-docs" OR "doc.html" OR "druid" OR status:(400 OR 500)))'
+        )
+    return f"{not_prefix}({' OR '.join(clauses)})"
+
+
+def build_trading_scraper_query(settings: Settings) -> str:
+    """Build Lucene query for high-volume trading scraper aggregation, or empty string if unconfigured."""
+    trading_domains = parse_csv_set(settings.security_patrol_trading_domains)
+    scraper_terms = parse_csv_set(settings.security_patrol_trading_scraper_terms, lower=False)
+    if not trading_domains or not scraper_terms:
+        return ""
+    return (
+        f"server_name:({_lucene_or_quoted(trading_domains)}) "
+        f"AND NOT status:403 AND ({_lucene_or_quoted(scraper_terms)})"
+    )
+
+
+class SecurityPatrolService:
+    """Runs periodic ES security patrols and manages the blocked-IP watchlist."""
+
+    async def add_blocked_ip(self, ip: str, ttl_seconds: int = 86400) -> bool:
+        """Add an IP to the blocked-IP verification watchlist."""
+        from logmind.core.redis import get_redis_client
+
+        clean_ip = ip.strip()
+        if not clean_ip:
+            return False
+        redis = get_redis_client()
+        await redis.sadd(_BLOCKED_IP_SET_KEY, clean_ip)
+        if ttl_seconds > 0:
+            await redis.expire(_BLOCKED_IP_SET_KEY, ttl_seconds)
+        return True
+
+    async def remove_blocked_ip(self, ip: str) -> bool:
+        from logmind.core.redis import get_redis_client
+
+        clean_ip = ip.strip()
+        if not clean_ip:
+            return False
+        redis = get_redis_client()
+        await redis.srem(_BLOCKED_IP_SET_KEY, clean_ip)
+        return True
+
+    async def list_blocked_ips(self) -> set[str]:
+        from logmind.core.redis import get_redis_client
+
+        try:
+            redis = get_redis_client()
+            raw_members = await redis.smembers(_BLOCKED_IP_SET_KEY)
+            return {
+                (m.decode("utf-8") if isinstance(m, bytes) else str(m)).strip()
+                for m in (raw_members or ())
+                if m
+            }
+        except Exception as exc:
+            logger.warning("security_patrol_list_blocked_ips_failed", error=str(exc))
+            return set()
+
+    async def _query_es_records(
+        self,
+        es_client: Any,
+        index_pattern: str,
+        query_string: str,
+        window_start: datetime,
+        window_end: datetime,
+        source_label: str,
+        *,
+        ignored_hosts: str = "",
+        size: int = 500,
+    ) -> list[AccessRecord]:
+        body = {
+            "size": size,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "query": {
+                "bool": {
+                    "must": [
+                        {
+                            "range": {
+                                "@timestamp": {
+                                    "gte": window_start.isoformat(),
+                                    "lte": window_end.isoformat(),
+                                }
+                            }
+                        },
+                        {"query_string": {"query": query_string}},
+                    ]
+                }
+            },
+        }
+        try:
+            resp = await es_client.search(index=index_pattern, body=body)
+        except Exception as exc:
+            logger.warning(
+                "security_patrol_es_query_failed",
+                index=index_pattern,
+                error=str(exc),
+            )
+            return []
+
+        hits = (resp or {}).get("hits", {}).get("hits", [])
+        records: list[AccessRecord] = []
+        for hit in hits:
+            rec = parse_access_hit(hit, source=source_label, ignored_hosts=ignored_hosts)
+            if rec is not None:
+                records.append(rec)
+        return records
+
+    async def filter_uncooled(
+        self,
+        findings: list[SecurityFinding],
+    ) -> list[SecurityFinding]:
+        """Return findings not currently cooled down (allowing P1 -> P0 escalation)."""
+        if not findings:
+            return []
+        from logmind.core.redis import get_redis_client
+
+        redis = get_redis_client()
+        fresh: list[SecurityFinding] = []
+        for f in findings:
+            key = f"{_DEDUP_KEY_PREFIX}{f.dedup_key}"
+            try:
+                raw_already = await redis.get(key)
+                if raw_already:
+                    already = (
+                        raw_already.decode("utf-8")
+                        if isinstance(raw_already, bytes)
+                        else str(raw_already)
+                    ).strip()
+                    if not (already == "P1" and f.priority == "P0"):
+                        continue
+            except Exception as exc:
+                logger.warning("security_patrol_dedup_read_failed", error=str(exc))
+            fresh.append(f)
+        return fresh
+
+    async def mark_cooled_down(
+        self,
+        findings: list[SecurityFinding],
+        cooldown_minutes: int = 60,
+    ) -> None:
+        """Persist cooldown keys only after notifications are actually delivered."""
+        if not findings:
+            return
+        from logmind.core.redis import get_redis_client
+
+        redis = get_redis_client()
+        ttl_seconds = max(cooldown_minutes, 1) * 60
+        for f in findings:
+            key = f"{_DEDUP_KEY_PREFIX}{f.dedup_key}"
+            try:
+                await redis.setex(key, ttl_seconds, f.priority)
+            except Exception as exc:
+                logger.warning("security_patrol_dedup_write_failed", error=str(exc))
+
+    async def _query_trading_scraper_findings(
+        self,
+        es_client: Any,
+        index_pattern: str,
+        query_string: str,
+        window_start: datetime,
+        window_end: datetime,
+        *,
+        p1_threshold: int = 300,
+        p0_threshold: int = 1500,
+        allowlist_ips: str = "",
+        ignored_hosts: str = "",
+        fallback_domain: str = "marketplace",
+    ) -> list[SecurityFinding]:
+        """Lightweight ES terms aggregation to catch high-volume scrapers without overflowing hit buffers."""
+        if not query_string:
+            return []
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "must": [
+                        {
+                            "range": {
+                                "@timestamp": {
+                                    "gte": window_start.isoformat(),
+                                    "lte": window_end.isoformat(),
+                                }
+                            }
+                        },
+                        {"query_string": {"query": query_string}},
+                    ]
+                }
+            },
+            "aggs": {
+                "by_ip": {
+                    "terms": {
+                        "field": "remote_addr.keyword",
+                        "size": 10,
+                        "min_doc_count": p1_threshold,
+                    },
+                    "aggs": {
+                        "top_domains": {
+                            "terms": {"field": "server_name.keyword", "size": 3}
+                        },
+                        "sample": {
+                            "top_hits": {"size": 1}
+                        },
+                    },
+                }
+            },
+        }
+        try:
+            resp = await es_client.search(index=index_pattern, body=body)
+        except Exception as exc:
+            logger.warning("security_patrol_trading_agg_failed", error=str(exc))
+            return []
+
+        allow_nets = parse_allowlist_networks(allowlist_ips)
+        buckets = (
+            (resp or {})
+            .get("aggregations", {})
+            .get("by_ip", {})
+            .get("buckets", [])
+        )
+        findings: list[SecurityFinding] = []
+        for bucket in buckets:
+            ip = str(bucket.get("key") or "").strip()
+            count = int(bucket.get("doc_count") or 0)
+            sample_hits = (
+                bucket.get("sample", {}).get("hits", {}).get("hits", [])
+            )
+            nodes: list[str] = []
+            sample_paths: list[str] = []
+            if sample_hits:
+                sample_rec = parse_access_hit(
+                    sample_hits[0], source="nginx", ignored_hosts=ignored_hosts
+                )
+                if sample_rec is None:
+                    continue
+                if sample_rec.client_ip != ip:
+                    continue
+                if sample_rec.node:
+                    nodes = [sample_rec.node]
+                if sample_rec.path:
+                    sample_paths = [f"{sample_rec.method} {sample_rec.path}"]
+            if (
+                not ip
+                or _PRIVATE_IP_RE.match(ip)
+                or is_ip_allowlisted(ip, allow_nets)
+                or count < p1_threshold
+            ):
+                continue
+            domain_buckets = bucket.get("top_domains", {}).get("buckets", [])
+            domains = [str(b.get("key")) for b in domain_buckets if b.get("key")] or [fallback_domain]
+            priority = "P0" if count >= p0_threshold else "P1"
+            node_desc = ", ".join(nodes) if nodes else "边缘网关节点"
+            findings.append(
+                SecurityFinding(
+                    rule_id="trading_scraper_abuse",
+                    priority=priority,
+                    title="高流量交易平台接口高频扫货/爬虫抓取",
+                    attacker_ip=ip,
+                    count=count,
+                    domains=domains,
+                    sample_paths=sample_paths or ["高频列表/详情查询接口"],
+                    nodes=nodes,
+                    status_summary={"non_403": count},
+                    latest_time=window_end.isoformat(),
+                    recommendation=(
+                        f"在传统 Nginx 接入节点（{node_desc}）封禁高频脚本 IP {ip}，"
+                        "防止打爆缓存/数据库连接池或引发恶意抢单。"
+                    ),
+                )
+            )
+        return findings
+
+    async def run_patrol(
+        self,
+        window_minutes: int | None = None,
+        es_client: Any | None = None,
+        now: datetime | None = None,
+        mark_cooldown: bool = False,
+    ) -> tuple[list[SecurityFinding], datetime, datetime]:
+        """Run one security patrol window and return uncooled findings."""
+        settings = get_settings()
+        win_mins = window_minutes or settings.security_patrol_window_minutes
+        window_end = now or datetime.now(UTC)
+        window_start = window_end - timedelta(minutes=win_mins)
+        combined_allowlist = ",".join(
+            part
+            for part in (
+                settings.security_patrol_allowlist_ips,
+                settings.http_access_attack_allowlist_ips,
+            )
+            if part
+        )
+
+        if es_client is None:
+            from logmind.core.elasticsearch import get_es_client
+
+            es_client = get_es_client()
+
+        blocked_ips = await self.list_blocked_ips()
+        ingress_query = build_ingress_security_query(settings)
+        if blocked_ips:
+            ip_clauses = " OR ".join(f'"{ip}"' for ip in sorted(blocked_ips))
+            ingress_query = f"({ingress_query}) OR ({ip_clauses})"
+        nginx_query = build_nginx_security_query(settings)
+
+        records: list[AccessRecord] = []
+        records.extend(
+            await self._query_es_records(
+                es_client,
+                settings.security_patrol_ingress_index,
+                ingress_query,
+                window_start,
+                window_end,
+                source_label="ingress",
+                ignored_hosts=settings.security_patrol_ignored_hosts,
+            )
+        )
+        records.extend(
+            await self._query_es_records(
+                es_client,
+                settings.security_patrol_nginx_index,
+                nginx_query,
+                window_start,
+                window_end,
+                source_label="nginx",
+                ignored_hosts=settings.security_patrol_ignored_hosts,
+            )
+        )
+
+        findings = evaluate_security_events(
+            records,
+            blocked_ips=blocked_ips,
+            allowlist_ips=combined_allowlist,
+            financial_domains=settings.security_patrol_financial_domains,
+            internal_domains=settings.security_patrol_internal_domains,
+            trading_domains=settings.security_patrol_trading_domains,
+            ingress_domains=settings.security_patrol_ingress_domains,
+            spa_fallback_domains=settings.security_patrol_spa_fallback_domains,
+            ingress_node_prefixes=settings.security_patrol_ingress_node_prefixes,
+            extra_sensitive_paths=settings.security_patrol_extra_sensitive_paths,
+            trading_scraper_terms=settings.security_patrol_trading_scraper_terms,
+            bruteforce_threshold=settings.security_patrol_bruteforce_threshold,
+            bruteforce_p0_threshold=settings.security_patrol_bruteforce_p0_threshold,
+            exploit_threshold=settings.security_patrol_exploit_threshold,
+            financial_probe_threshold=settings.security_patrol_financial_probe_threshold,
+            financial_verify_400_threshold=settings.security_patrol_financial_verify_400_threshold,
+            financial_write_err_threshold=settings.security_patrol_financial_write_err_threshold,
+            financial_write_hits_threshold=settings.security_patrol_financial_write_hits_threshold,
+            financial_callback_err_threshold=settings.security_patrol_financial_callback_err_threshold,
+            trading_scraper_p1_threshold=settings.security_patrol_trading_scraper_p1_threshold,
+            trading_scraper_p0_threshold=settings.security_patrol_trading_scraper_p0_threshold,
+        )
+        trading_query = build_trading_scraper_query(settings)
+        if trading_query:
+            default_trading_dom = next(
+                iter(sorted(parse_csv_set(settings.security_patrol_trading_domains))),
+                "marketplace",
+            )
+            trading_findings = await self._query_trading_scraper_findings(
+                es_client,
+                settings.security_patrol_nginx_index,
+                trading_query,
+                window_start,
+                window_end,
+                p1_threshold=settings.security_patrol_trading_scraper_p1_threshold,
+                p0_threshold=settings.security_patrol_trading_scraper_p0_threshold,
+                allowlist_ips=combined_allowlist,
+                ignored_hosts=settings.security_patrol_ignored_hosts,
+                fallback_domain=default_trading_dom,
+            )
+            existing_dedup = {f.dedup_key for f in findings}
+            for tf in trading_findings:
+                if tf.dedup_key not in existing_dedup:
+                    findings.append(tf)
+
+        fresh = await self.filter_uncooled(findings)
+        if mark_cooldown and fresh:
+            await self.mark_cooled_down(
+                fresh,
+                cooldown_minutes=settings.security_patrol_cooldown_minutes,
+            )
+        return fresh, window_start, window_end
+
+
+security_patrol_service = SecurityPatrolService()

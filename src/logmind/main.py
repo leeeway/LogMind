@@ -52,7 +52,13 @@ async def lifespan(app: FastAPI):
 
     # Initialize database
     from logmind.core.database import init_db
-    await init_db()
+    from logmind.core.logging import get_logger
+
+    log = get_logger(__name__)
+    try:
+        await init_db()
+    except Exception as e:
+        log.error("database_init_failed_at_startup", error=str(e))
 
     yield
 

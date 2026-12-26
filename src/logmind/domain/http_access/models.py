@@ -380,6 +380,8 @@ def is_allowed_site(site: str, allowed_suffixes: tuple[str, ...]) -> bool:
         pass
     if not _HOST_RE.fullmatch(normalized):
         return False
+    if not allowed_suffixes:
+        return True
     return any(
         normalized == suffix or normalized.endswith(f".{suffix}")
         for suffix in allowed_suffixes

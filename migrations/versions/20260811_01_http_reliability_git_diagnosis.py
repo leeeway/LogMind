@@ -89,10 +89,10 @@ def upgrade() -> None:
         op.execute(
             sa.text("""
             UPDATE http_access_site_config SET role = CASE
-                WHEN LOWER(site) LIKE '%tong%' THEN 'app'
+                WHEN LOWER(site) LIKE '%portal%' THEN 'app'
                 WHEN LOWER(site) LIKE '%account%' THEN 'account'
                 WHEN LOWER(site) LIKE '%billing%'
-                  OR LOWER(site) LIKE '%walletpay%'
+                  OR LOWER(site) LIKE '%wallet%'
                   OR LOWER(site) LIKE '%payment%'
                   OR LOWER(site) LIKE '%-pay.%'
                   OR LOWER(site) LIKE 'pay.%' THEN 'payment'

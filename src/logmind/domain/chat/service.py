@@ -545,21 +545,33 @@ def _extract_error_core(msg: str, max_len: int = 500) -> str:
 class ChatService:
     """Manages chat sessions and AI inference with multi-round ReAct reasoning."""
 
-    @staticmethod
-    def _extract_domain_from_index_pattern(index_pattern: str) -> str | None:
-        if ".example.com" not in index_pattern:
-            return None
-        domain = index_pattern.rstrip("*").rstrip("-")
-        for prefix in ("master-", "develop-", ".ds-master-", ".ds-develop-"):
-            if domain.startswith(prefix):
-                domain = domain[len(prefix):]
-                break
-        if ".example.com" not in domain:
-            return None
-        return domain.split(".example.com")[0] + ".example.com"
+    _DOMAIN_TOKEN_RE = re.compile(
+        r"((?:\.ds-)?(?:(?:master|develop|prod|stage|release)-)?"
+        r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.(?:cn|com|net|org|io|dev|internal|local))",
+        re.IGNORECASE,
+    )
+    _TRAILING_DATE_GEN_RE = re.compile(
+        r"[-.]\d{4}[.-]\d{2}(?:[.-]\d{2})?(?:[-.]\d{4,8})?$|[-.]\d{6,}$"
+    )
 
-    @staticmethod
-    def _service_lookup_keys(value: str | None) -> set[str]:
+    @classmethod
+    def _extract_domain_from_index_pattern(cls, index_pattern: str) -> str | None:
+        if not index_pattern or "." not in index_pattern:
+            return None
+        candidate = index_pattern.strip().strip("*").rstrip("-")
+        if candidate.startswith(".ds-"):
+            candidate = candidate[4:]
+        candidate = re.sub(r"^(?:master|develop|prod|stage|release)-", "", candidate, flags=re.IGNORECASE)
+        candidate = cls._TRAILING_DATE_GEN_RE.sub("", candidate).rstrip("-.")
+        m = re.match(
+            r"^([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+\.(?:cn|com|net|org|io|dev|internal|local))(?=$|[-*])",
+            candidate,
+            flags=re.IGNORECASE,
+        )
+        return m.group(1) if m else None
+
+    @classmethod
+    def _service_lookup_keys(cls, value: str | None) -> set[str]:
         """Build normalized lookup keys for service names, domains and index patterns."""
         if not value:
             return set()
@@ -574,16 +586,16 @@ class ChatService:
             keys.add(raw)
             keys.add(compact)
 
-            normalized = compact
-            normalized = re.sub(r"^\.ds-", "", normalized)
+            normalized = re.sub(r"^\.ds-", "", compact)
             normalized = re.sub(r"^(master|develop|prod|stage|release)-", "", normalized)
-            if ".example.com" in normalized:
-                normalized = normalized.split(".example.com", 1)[0] + ".example.com"
+            extracted = cls._extract_domain_from_index_pattern(normalized)
+            if extracted:
+                normalized = extracted.lower()
             keys.add(normalized)
 
-            if ".example.com" in compact:
-                domain = compact.split(".example.com", 1)[0] + ".example.com"
-                keys.add(domain)
+            compact_domain = cls._extract_domain_from_index_pattern(compact)
+            if compact_domain:
+                keys.add(compact_domain.lower())
 
         return {key for key in keys if key}
 
@@ -832,12 +844,7 @@ class ChatService:
         if service_query:
             cleaned = cleaned.replace(service_query, " ")
 
-        cleaned = re.sub(
-            r"((?:\.ds-)?(?:(?:master|develop|prod|stage|release)-)?[A-Za-z0-9_.-]+\.example\.cn)",
-            " ",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
+        cleaned = cls._DOMAIN_TOKEN_RE.sub(" ", cleaned)
         cleaned = re.sub(r"业务线\s*[：:]?", " ", cleaned)
         cleaned = re.sub(
             r"(?:最近|最新|近|过去)\s*\d+\s*(?:分钟|分|min|minute|m|小时|时|h|hour|天|日|d|day)",
@@ -860,11 +867,7 @@ class ChatService:
 
     def _extract_service_query_from_text(self, text: str, biz_lines: list) -> str:
         normalized = text or ""
-        domain_match = re.search(
-            r"((?:\.ds-)?(?:(?:master|develop|prod|stage|release)-)?[A-Za-z0-9_.-]+\.example\.cn)",
-            normalized,
-            flags=re.IGNORECASE,
-        )
+        domain_match = self._DOMAIN_TOKEN_RE.search(normalized)
         if domain_match:
             return domain_match.group(1).strip()
 
@@ -2081,7 +2084,7 @@ class ChatService:
         # ── Query ES directly for real-time health ────────────
         index_pattern = target.es_index_pattern if target.es_index_pattern else "*"
 
-        # Extract gy.domain from index pattern or field_mapping
+        # Extract structured domain from index pattern or field_mapping
         # Pattern like "master-stage-account-login-service.example.com*"
         # → domain = "stage-account-login-service.example.com"
         domain_filter = None

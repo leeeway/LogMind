@@ -139,7 +139,7 @@ class BusinessLine(Base, UUIDPrimaryKeyMixin, TimestampMixin):
 
     # Configurable field mapping for varied log formats (JSON text)
     # Defines how to map source-specific fields to LogMind standard fields.
-    # Example for Enterprise Filebeat format:
+    # Example for Filebeat structured metadata format:
     # {
     #   "level_field": "gy.filetype",
     #   "level_mapping": {"info.log": "info", "error.log": "error", ...},

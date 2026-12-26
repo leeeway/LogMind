@@ -22,10 +22,10 @@ logger = get_logger(__name__)
 # ── Index name parsing ──────────────────────────────────
 # Strip trailing date patterns and generation numbers:
 #   master-game-api-2026.08.14                → game-api
-#   .ds-master-8004-tong.oa.example.com-2026.07.29-001838 → 8004-tong.oa.example.com
+#   .ds-master-8004-portal.internal.example.com-2026.07.29-001838 → 8004-portal.internal.example.com
 #   master-app-server-2026.08                 → app-server
 #   master-svc-000001                         → svc
-#   master-billing-pay.example.com-2026.08.14     → billing-pay.example.com
+#   master-billing-pay.example.com-2026.08.14 → billing-pay.example.com
 _DS_SUFFIX_RE = re.compile(
     r"[-.]\d{4}[\.\-]\d{2}[\.\-]\d{2}[-.]\d{4,8}$|[-.]\d{4}[\.\-]\d{2}[\.\-]?\d{0,2}$|[-.]\d{6,}$"
 )
@@ -37,7 +37,7 @@ def parse_service_name(index_name: str, prefix: str = "master-") -> str | None:
 
     Examples:
         master-stage-billing-pay.example.com-2026.08.14 → stage-billing-pay.example.com
-        .ds-master-8004-tong.oa.example.com-2026.07.29-001838 → 8004-tong.oa.example.com
+        .ds-master-8004-portal.internal.example.com-2026.07.29-001838 → 8004-portal.internal.example.com
         master-slowcoach-connector-server-000001     → slowcoach-connector-server
         master-game-api                              → game-api
         develop-game-api-2026.08.14                  → None  (wrong prefix)

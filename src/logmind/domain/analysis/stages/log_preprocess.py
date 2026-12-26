@@ -339,7 +339,7 @@ class LogPreprocessStage(PipelineStage):
                 item.update(group_info)
             selected_evidence.append(item)
 
-            # Enterprise gy.* context (fallback to gy.service for Windows/background services)
+            # Structured service metadata context (fallback to service name for VM/background services)
             gy = log.get("gy", {}) if isinstance(log.get("gy"), dict) else {}
             domain = gy.get("domain") or gy.get("service") or ""
             branch = gy.get("branch", "")
@@ -588,7 +588,7 @@ class LogPreprocessStage(PipelineStage):
             if filetype in {"sys.log.txt", "sys.log", "app.log.txt"} or filetype.endswith(".txt"):
                 csharp_score += 2
             if re.search(
-                r"(?<![A-Za-z0-9_])(?:System|Microsoft|Newtonsoft|App|BeIT|ZooKeeperNet)"
+                r"(?<![A-Za-z0-9_.])(?:System|Microsoft|Newtonsoft|StackExchange|FreeRedis|BeIT|ZooKeeperNet|[A-Z][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*)"
                 r"(?:\.[A-Za-z0-9_`+]+)*(?:\.(?:Exception|Error)|[A-Za-z0-9_`+]+(?:Exception|Error))"
                 r"(?![A-Za-z0-9_])",
                 msg,

@@ -83,30 +83,30 @@ async def check_redis() -> ComponentHealth:
 
 
 async def check_elasticsearch() -> ComponentHealth:
-    """Probe Elasticsearch cluster health."""
+    """Probe Elasticsearch connectivity via ping (no monitor privilege needed)."""
     try:
         from logmind.core.elasticsearch import get_es_client
 
         t0 = time.monotonic()
         es = get_es_client()
-        info = await es.cluster.health()
+        alive = await es.ping(request_timeout=5)
         latency = (time.monotonic() - t0) * 1000
 
-        cluster_status = info.get("status", "unknown")
-        status_map = {"green": "ok", "yellow": "degraded", "red": "down"}
-
-        return ComponentHealth(
-            status=status_map.get(cluster_status, "degraded"),
-            latency_ms=round(latency, 1),
-            detail={
-                "cluster": cluster_status,
-                "nodes": info.get("number_of_nodes", 0),
-                "active_shards": info.get("active_shards", 0),
-            },
-        )
+        if alive:
+            return ComponentHealth(
+                status="ok",
+                latency_ms=round(latency, 1),
+                detail={"reachable": True},
+            )
+        else:
+            return ComponentHealth(
+                status="degraded",
+                latency_ms=round(latency, 1),
+                detail={"reachable": False},
+            )
     except Exception as e:
         logger.error("health_es_failed", error=str(e))
-        return ComponentHealth(status="down", error=str(e)[:200])
+        return ComponentHealth(status="degraded", error=str(e)[:200])
 
 
 def check_celery() -> ComponentHealth:

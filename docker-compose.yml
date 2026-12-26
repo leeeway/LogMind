@@ -20,7 +20,7 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ES_HOSTS=http://192.0.2.101:9200
+      - ES_HOSTS=http://elasticsearch:9200
       - SECRET_KEY=dev-secret-key-change-in-production
       - JWT_SECRET_KEY=dev-jwt-secret-change-in-production
       - ENCRYPTION_KEY=dev-encryption-key-change-me
@@ -51,7 +51,7 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ES_HOSTS=http://192.0.2.101:9200
+      - ES_HOSTS=http://elasticsearch:9200
       - SECRET_KEY=dev-secret-key-change-in-production
       - ENCRYPTION_KEY=dev-encryption-key-change-me
     depends_on:
@@ -77,7 +77,7 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - CELERY_RESULT_BACKEND=redis://redis:6379/2
-      - ES_HOSTS=http://192.0.2.101:9200
+      - ES_HOSTS=http://elasticsearch:9200
       - ENCRYPTION_KEY=dev-encryption-key-change-me
     depends_on:
       - worker

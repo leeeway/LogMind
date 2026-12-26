@@ -111,11 +111,24 @@ async def persisted_delivery_records(ctx: PipelineContext) -> dict:
                                 .get("priority_decision", {})
                                 .get("priority", "P1"),
                                 "count": metadata.get("fingerprint_counts", {}).get(k, 1),
+                                "aliases": metadata.get("fingerprint_aliases", {}).get(k, []),
                             }
                             for k in metadata.get("fingerprint_keys", [])
                         }
                     for key, value in saved.items():
-                        records.setdefault(key, value)
+                        if key not in records:
+                            records[key] = dict(value)
+                        else:
+                            # Merge known aliases across recent deliveries so overlapping
+                            # patrol windows do not falsely look like new semantic identities.
+                            merged_aliases = list(
+                                dict.fromkeys(
+                                    (records[key].get("aliases") or [])
+                                    + (value.get("aliases") or [])
+                                )
+                            )
+                            if merged_aliases:
+                                records[key]["aliases"] = merged_aliases
                 except (TypeError, ValueError, KeyError):
                     continue
             if len(rows) < 100:
@@ -159,7 +172,8 @@ async def delivered_unchanged(ctx: PipelineContext) -> bool:
                 ctx.log_metadata["dedup_reason"] = "no_successful_delivery"
                 return False
             expected = set(ctx.log_metadata.get("fingerprint_aliases", {}).get(key, []))
-            if expected and not expected.issubset(state.get("aliases", [])):
+            known_aliases = set(state.get("aliases") or [])
+            if expected and known_aliases and not expected.issubset(known_aliases):
                 ctx.log_metadata["dedup_reason"] = "new_semantic_identity"
                 return False
             if rank.get(priority, 2) < rank.get(state.get("priority"), 2):

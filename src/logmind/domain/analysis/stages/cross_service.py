@@ -41,8 +41,35 @@ class CrossServiceCorrelationStage(PipelineStage):
         self.log_service = log_service
 
     async def execute(self, ctx: PipelineContext) -> PipelineContext:
-        # Skip if no related services configured
-        if not ctx.related_services:
+        # Skip if primary service has no errors (nothing to correlate)
+        if ctx.log_count == 0:
+            return ctx
+
+        from logmind.domain.analysis.downstream import (
+            extract_downstream_failures,
+            extract_downstream_root_hint,
+            match_business_lines_by_hosts,
+        )
+
+        # Deterministically extract downstream HTTP/Feign failure targets from logs
+        # so correlation works even when related_services is not manually configured.
+        downstream_targets = extract_downstream_failures(
+            ctx.processed_logs or "",
+            exclude_hosts=[ctx.domain, ctx.es_index_pattern],
+        )
+        if downstream_targets:
+            ctx.log_metadata["downstream_targets"] = downstream_targets
+            logger.info(
+                "cross_service_downstream_targets_extracted",
+                task_id=ctx.task_id,
+                targets=[t["target_label"] for t in downstream_targets],
+            )
+
+        upstream_ids = (ctx.related_services or {}).get("upstream", [])
+        downstream_ids = (ctx.related_services or {}).get("downstream", [])
+        all_related = list(upstream_ids) + list(downstream_ids)
+
+        if not all_related and not downstream_targets:
             logger.info(
                 "cross_service_skip_no_relations",
                 task_id=ctx.task_id,
@@ -50,41 +77,54 @@ class CrossServiceCorrelationStage(PipelineStage):
             )
             return ctx
 
-        # Skip if primary service has no errors (nothing to correlate)
-        if ctx.log_count == 0:
-            return ctx
-
-        upstream_ids = ctx.related_services.get("upstream", [])
-        downstream_ids = ctx.related_services.get("downstream", [])
-        all_related = upstream_ids + downstream_ids
-
-        if not all_related:
-            return ctx
-
         # Limit fan-out
         all_related = all_related[:MAX_RELATED_SERVICES]
 
-        # Load related business line configs from DB
+        # Load related business line configs from DB (static relations + auto-discovered downstream)
         from sqlalchemy import select
         from logmind.core.database import get_db_context
         from logmind.domain.tenant.models import BusinessLine
 
         related_configs: dict[str, dict] = {}
         async with get_db_context() as session:
-            stmt = select(BusinessLine).where(
-                BusinessLine.id.in_(all_related),
-                BusinessLine.is_active == True,  # noqa: E712
-                BusinessLine.tenant_id == ctx.tenant_id,
-            )
-            result = await session.execute(stmt)
-            for biz in result.scalars().all():
-                direction = "upstream" if biz.id in upstream_ids else "downstream"
-                related_configs[biz.id] = {
-                    "name": biz.name,
-                    "es_index_pattern": biz.es_index_pattern,
-                    "language": biz.language,
-                    "direction": direction,
-                }
+            if all_related:
+                stmt = select(BusinessLine).where(
+                    BusinessLine.id.in_(all_related),
+                    BusinessLine.is_active == True,  # noqa: E712
+                    BusinessLine.tenant_id == ctx.tenant_id,
+                )
+                result = await session.execute(stmt)
+                for biz in result.scalars().all():
+                    direction = "upstream" if biz.id in upstream_ids else "downstream"
+                    related_configs[biz.id] = {
+                        "name": biz.name,
+                        "es_index_pattern": biz.es_index_pattern,
+                        "language": biz.language,
+                        "direction": direction,
+                        "discovery": "configured",
+                    }
+
+            remaining_slots = MAX_RELATED_SERVICES - len(related_configs)
+            if downstream_targets and remaining_slots > 0:
+                stmt_all = select(BusinessLine).where(
+                    BusinessLine.is_active == True,  # noqa: E712
+                    BusinessLine.tenant_id == ctx.tenant_id,
+                )
+                all_result = await session.execute(stmt_all)
+                exclude_ids = set(related_configs.keys()) | {ctx.business_line_id}
+                auto_matched = match_business_lines_by_hosts(
+                    [t["target_host"] for t in downstream_targets],
+                    list(all_result.scalars().all()),
+                    exclude_ids=exclude_ids,
+                )
+                for biz in auto_matched[:remaining_slots]:
+                    related_configs[biz.id] = {
+                        "name": biz.name,
+                        "es_index_pattern": biz.es_index_pattern,
+                        "language": biz.language,
+                        "direction": "downstream",
+                        "discovery": "auto_extracted",
+                    }
 
         if not related_configs:
             logger.info(
@@ -151,6 +191,19 @@ class CrossServiceCorrelationStage(PipelineStage):
                 )
 
         ctx.correlated_errors = correlated
+
+        downstream_summaries = []
+        for ce in correlated:
+            if ce.get("direction") != "downstream":
+                continue
+            hint = extract_downstream_root_hint(ce.get("error_samples", []))
+            downstream_summaries.append({
+                "service_name": ce["service_name"],
+                "error_count": ce["error_count"],
+                "hint": hint,
+            })
+        if downstream_summaries:
+            ctx.log_metadata["downstream_correlated_summary"] = downstream_summaries[:3]
 
         if correlated:
             logger.info(

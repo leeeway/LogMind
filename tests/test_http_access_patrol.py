@@ -619,6 +619,53 @@ class _FakeEs:
         return self.responses.pop(0)
 
 
+def test_collect_window_queries_nginx_and_ingress_indices(monkeypatch):
+    aggregation = {
+        "aggregations": {
+            "by_minute_site": {
+                "buckets": [
+                    {
+                        "key": {
+                            "minute": int(_utc().timestamp() * 1000),
+                            "site": "api.example.com",
+                        },
+                        "doc_count": 1,
+                        "status_4xx": {"doc_count": 0},
+                        "status_5xx": {"doc_count": 0},
+                        "gateway_5xx": {"doc_count": 0},
+                        "upstream_5xx": {"doc_count": 0},
+                        "latency": {"values": {}},
+                    }
+                ],
+            }
+        }
+    }
+    es = _FakeEs([aggregation, aggregation])
+    monkeypatch.setattr(
+        "logmind.domain.http_access.service.get_settings",
+        lambda: SimpleNamespace(
+            http_access_index_list=(
+                "nginx-log-json",
+                "ingress-nginx-master-external-log",
+            ),
+            http_access_allowed_suffix_list=("example.com",),
+        ),
+    )
+
+    metrics = asyncio.run(
+        HttpAccessService(es=es).collect_window(
+            _utc(),
+            _utc() + timedelta(minutes=5),
+        )
+    )
+
+    assert {metric.source for metric in metrics} == {"nginx", "ingress"}
+    assert {call["index"] for call in es.search_calls} == {
+        "nginx-log-json",
+        "ingress-nginx-master-external-log",
+    }
+
+
 def test_composite_aggregation_counts_more_than_ten_thousand_documents():
     es = _FakeEs(
         [

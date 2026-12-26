@@ -548,6 +548,10 @@ def _build_alert_location_summary(
     - 下一步: 验证动作
     - 分析入口
     """
+    from logmind.domain.analysis.downstream import (
+        extract_downstream_failures,
+        format_downstream_alert_line,
+    )
     from logmind.domain.analysis.evidence import build_root_cause_evidence, parse_json_object
     from logmind.domain.analysis.stages.result_parse import (
         _sanitize_negative_boilerplate,
@@ -603,7 +607,32 @@ def _build_alert_location_summary(
     # Compact content
     content = _extract_compact_issue(raw_content, _MAX_ALERT_ISSUE_CHARS)
 
+    # Extract downstream dependency failures for clear root-cause attribution
+    meta = getattr(ctx, "log_metadata", None) or {}
+    downstream_targets = meta.get("downstream_targets") or []
+    if not downstream_targets:
+        downstream_targets = extract_downstream_failures(
+            f"{raw_content}\n{getattr(ctx, 'processed_logs', '')}",
+            max_items=3,
+            exclude_hosts=[
+                getattr(ctx, "domain", "") or "",
+                getattr(ctx, "es_index_pattern", "") or "",
+            ],
+        )
+    downstream_line = format_downstream_alert_line(downstream_targets)
+    downstream_correlated = meta.get("downstream_correlated_summary") or []
+
     evidence_lines: list[str] = []
+    for ds in downstream_correlated[:2]:
+        ds_name = str(ds.get("service_name") or "").strip()
+        ds_hint = str(ds.get("hint") or "").strip()
+        ds_cnt = ds.get("error_count")
+        if ds_name and ds_hint:
+            cnt_text = f" ({ds_cnt}条)" if ds_cnt else ""
+            rendered_ds = f"下游异常({ds_name}){cnt_text}: {ds_hint[:120]}"
+            if rendered_ds not in evidence_lines:
+                evidence_lines.append(rendered_ds)
+
     for item in evidence:
         rendered = _format_evidence_item(item)
         detail = str(item.get("detail") or "")
@@ -640,6 +669,8 @@ def _build_alert_location_summary(
         lines.append(f"疑似原因: {cause}")
     if location and location not in (ctx.business_line_name, ""):
         lines.append(f"位置: {location}")
+    if downstream_line:
+        lines.append(f"下游依赖: {downstream_line}")
     if evidence_lines:
         lines.extend([
             "证据:",

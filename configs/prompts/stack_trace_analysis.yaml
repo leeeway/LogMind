@@ -16,8 +16,8 @@ system_prompt: |
      - Java: 从最外层异常沿 Caused by 链追踪到最内层根因
      - C#: 从外层异常沿 InnerException 追踪（--- End of inner exception --- 标记）
   2. **代码定位**：
-     - Java: 重点关注 com.example.* 包名下的类和方法
-     - C#: 重点关注 App.* 命名空间下的类和方法
+     - Java: 重点关注项目自身业务包名下的类和方法
+     - C#: 重点关注应用自身业务命名空间下的类和方法
   3. **模式识别**：合并同一异常类的多次出现，统计频率和影响范围
   4. **根因分类**：
      - 编程错误（NullPointerException / NullReferenceException, ClassCastException / InvalidCastException 等）

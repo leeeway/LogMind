@@ -262,7 +262,10 @@ def test_ai_alert_template_uses_compact_summary_heading():
         log_count=91,
     )
 
-    assert "**摘要**:" in content
+    assert "问题: 数据库连接池等待超时" in content
+    assert "**摘要**:" not in content
+    assert "请及时处理" not in content
+    assert "登录 LogMind 平台" not in content
     assert "**AI 分析结论**:" not in content
     assert "**扫描日志数**: 91 条" in content
     assert "**分析日志数**:" not in content
@@ -603,3 +606,27 @@ async def test_ai_off_error_notification_aggregation_uses_summary_signature(monk
     assert captured["error_signature"]
     assert captured["error_signature"] != "error"
     assert "NullPointerException" in captured["error_signature"]
+
+
+def test_redundant_alert_cause_with_extra_clause_and_score_is_suppressed():
+    from logmind.domain.analysis.tasks import _is_redundant_alert_text
+
+    issue = (
+        "Node01 在 2026-12-24 00:30:45 UTC 报告向数据库记录 System.Exception 异常失败，"
+        "聚合标记为 133 次；已确认异常记录落库失败，可能影响故障追踪，但不能据此认定业务数据写入失败或全站不可用。"
+    )
+    cause = (
+        "Node01 在 2026-12-24 00:30:45 UTC 报告向数据库记录 System.Exception 异常失败，"
+        "聚合标记为 133 次；具体发生时段和业务方法未提供。已确认异常记录落库失败，可能影响故障追踪，"
+        "但不能据此认定业务数据写入失败或全站不可用。 (评分 79%)"
+    )
+    assert _is_redundant_alert_text(cause, issue) is True
+    assert _is_redundant_alert_text("Redis 连接池耗尽导致获取连接超过 100ms (评分 92%)", issue) is False
+
+
+def test_events_metadata_falls_back_to_gy_service():
+    from logmind.domain.log.events import metadata
+
+    meta = metadata({"gy": {"service": "order-monitor-worker", "filetype": "Error.Log.txt"}, "host": {"name": "VM01"}})
+    assert meta["domain"] == "order-monitor-worker"
+    assert meta["host_name"] == "VM01"

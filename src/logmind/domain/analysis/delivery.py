@@ -41,7 +41,8 @@ def notification_summary(findings):
         (
             f
             for f in findings
-            if f.get("alertable") is not False and str(f.get("content", "")).strip()
+            if f.get("severity") == "critical"
+            and f.get("alertable") is not False and str(f.get("content", "")).strip()
         ),
         key=lambda f: (rank.get(f.get("severity"), 0), f.get("result_type") == "root_cause"),
         reverse=True,
@@ -166,6 +167,9 @@ async def deliver(task_id):
         ctx = restore(data["context"])
         if ctx.tenant_id != tenant_id or ctx.business_line_id != business_line_id:
             raise ValueError("notification checkpoint scope mismatch")
+        if not notification_summary(ctx.alerts_fired):
+            await save_checkpoint(ctx, "suppressed")
+            return
         async with get_db_context() as session:
             biz = await session.get(BusinessLine, business_line_id)
             if not biz or biz.tenant_id != tenant_id or not biz.is_active or not biz.ai_enabled:
@@ -195,7 +199,9 @@ async def deliver(task_id):
         for i, alert in enumerate(alerts):
             if i in sent:
                 continue
-            if alert.get("alertable") is False or not str(alert.get("content", "")).strip():
+            if (alert.get("severity") != "critical"
+                    or alert.get("alertable") is False
+                    or not str(alert.get("content", "")).strip()):
                 sent.append(i)
                 continue
             ctx.log_metadata["delivery_managed"] = True

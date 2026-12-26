@@ -79,7 +79,7 @@ INFRA_SIGNALS: list[str] = [
 ]
 
 # ── Business failure signals (Chinese) ───────────────────
-# Common Chinese error phrases used in Enterprise Java/C# services.
+# Common Chinese error phrases used in enterprise Java/C# services.
 # These indicate real business-level failures regardless of log level.
 BUSINESS_FAILURE_SIGNALS: list[str] = [
     "请求失败",

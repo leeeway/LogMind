@@ -7,11 +7,33 @@ metadata:
 data:
   APP_ENV: {{ .Values.config.appEnv | quote }}
   DEBUG: {{ .Values.config.debug | quote }}
+  PUBLIC_APP_URL: {{ .Values.config.publicAppUrl | quote }}
   ES_HOSTS: {{ .Values.config.elasticsearch.hosts | quote }}
   ES_USERNAME: {{ .Values.config.elasticsearch.username | quote }}
   ES_VERIFY_CERTS: {{ .Values.config.elasticsearch.verifyCerts | quote }}
   WECHAT_ENABLED: {{ .Values.config.wechat.enabled | quote }}
   WECHAT_WEBHOOK_URL: {{ .Values.config.wechat.webhookUrl | quote }}
+  HTTP_ACCESS_PATROL_ENABLED: {{ .Values.config.httpAccess.patrolEnabled | quote }}
+  HTTP_ACCESS_NOTIFICATION_ENABLED: {{ .Values.config.httpAccess.notificationEnabled | quote }}
+  HTTP_ACCESS_AI_ENABLED: {{ .Values.config.httpAccess.aiEnabled | quote }}
+  HTTP_ACCESS_INDEXES: {{ .Values.config.httpAccess.indexes | quote }}
+  HTTP_ACCESS_ALLOWED_SUFFIXES: {{ .Values.config.httpAccess.allowedSuffixes | quote }}
+  HTTP_ACCESS_WINDOW_MINUTES: {{ .Values.config.httpAccess.windowMinutes | quote }}
+  HTTP_ACCESS_WEBHOOK_URL: {{ .Values.config.httpAccess.webhookUrl | quote }}
+  HTTP_ACCESS_TENANT_ID: {{ .Values.config.httpAccess.tenantId | quote }}
+  HTTP_ACCESS_METRICS_INDEX: {{ .Values.config.httpAccess.metricsIndex | quote }}
+  HTTP_ACCESS_METRICS_RETENTION_DAYS: {{ .Values.config.httpAccess.metricsRetentionDays | quote }}
+  HTTP_ACCESS_BASELINE_DAYS: {{ .Values.config.httpAccess.baselineDays | quote }}
+  HTTP_ACCESS_DEDUP_MINUTES: {{ .Values.config.httpAccess.dedupMinutes | quote }}
+  HTTP_ACCESS_INGRESS_4XX_MIN_COUNT: {{ .Values.config.httpAccess.ingress4xxMinCount | quote }}
+  HTTP_ACCESS_INGRESS_4XX_MIN_RATE: {{ .Values.config.httpAccess.ingress4xxMinRate | quote }}
+  HTTP_ACCESS_ROUTE_BASELINE_MIN_SAMPLES: {{ .Values.config.httpAccess.routeBaselineMinSamples | quote }}
+  HTTP_ACCESS_ROUTE_BASELINE_MIN_DAYS: {{ .Values.config.httpAccess.routeBaselineMinDays | quote }}
+  HTTP_ACCESS_ROUTE_BASELINE_RATE_MULTIPLIER: {{ .Values.config.httpAccess.routeBaselineRateMultiplier | quote }}
+  HTTP_ACCESS_ROUTE_BASELINE_RATE_DELTA: {{ .Values.config.httpAccess.routeBaselineRateDelta | quote }}
+  HTTP_ACCESS_RUN_HISTORY_LIMIT: {{ .Values.config.httpAccess.runHistoryLimit | quote }}
+  HTTP_ACCESS_MAX_NOTIFICATION_SITES: {{ .Values.config.httpAccess.maxNotificationSites | quote }}
+  HTTP_ACCESS_SAMPLE_SIZE: {{ .Values.config.httpAccess.sampleSize | quote }}
   ANALYSIS_SEVERITY_THRESHOLD: {{ .Values.config.analysis.severityThreshold | quote }}
   ANALYSIS_MAX_LOGS_PER_TASK: {{ .Values.config.analysis.maxLogsPerTask | quote }}
   ANALYSIS_DAILY_TASK_LIMIT: {{ .Values.config.analysis.dailyTaskLimit | quote }}

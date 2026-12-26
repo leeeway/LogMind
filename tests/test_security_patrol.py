@@ -1,0 +1,447 @@
+"""Tests for automated security probing, exposure, and block-bypass patrol."""
+
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from logmind.domain.security_patrol.detector import SecurityPatrolService
+from logmind.domain.security_patrol.rules import (
+    evaluate_security_events,
+    format_security_alert_markdown,
+    parse_access_hit,
+)
+
+_TEST_FIN_DOMAINS = (
+    "api-billing.example.com,billing.example.com,pay.example.com,"
+    "api.pay.example.com,interface.pay.example.com,interface.market.example.com"
+)
+_TEST_INTERNAL_DOMAINS = "pay.module.example.com,settlement.module.example.com"
+_TEST_TRADING_DOMAINS = "market.example.com,api.market.example.com"
+_TEST_INGRESS_DOMAINS = "api-billing.example.com,billing.example.com"
+
+
+def _mk_hit(
+    *,
+    ip: str = "198.51.100.48",
+    client_ip: str = "",
+    domain: str = "account.example.com",
+    node: str = "ingress-node-1",
+    request: str = "GET /user?account=zzzzzzzzz HTTP/1.1",
+    status: int = 200,
+    body_bytes: int = 448,
+    time_local: str = "26/Dec/2026:14:09:37 +0800",
+):
+    return {
+        "_source": {
+            "remote_addr": ip,
+            "client_ip": client_ip,
+            "server_name": domain,
+            "host": {"name": node},
+            "request": request,
+            "status": str(status),
+            "body_bytes_sent": str(body_bytes),
+            "time_local": time_local,
+            "http_user_agent": "Mozilla/5.0",
+        }
+    }
+
+
+def test_parse_access_hit_prefers_cdn_client_ip_and_handles_broken_json():
+    cdn_hit = _mk_hit(
+        ip="203.0.113.10",  # CDN origin IP — must NOT be flagged
+        client_ip="198.51.100.48",
+        domain="forum.example.com",
+        request="GET /forum/thread?id=1 HTTP/1.1",
+    )
+    rec = parse_access_hit(cdn_hit, source="nginx")
+    assert rec is not None
+    assert rec.client_ip == "198.51.100.48"
+    assert rec.domain == "forum.example.com"
+
+    broken_raw = (
+        '{"server_name":"account.example.com","remote_addr":"198.51.100.48",'
+        '"request":"GET /user?account=zzzzzzzzz HTTP/1.1","status":"200",'
+        '"body_bytes_sent":"448","hostname":"ingress-node-2","bad":"\\u00zz"}'
+    )
+    rec2 = parse_access_hit(broken_raw)
+    assert rec2 is not None
+    assert rec2.client_ip == "198.51.100.48"
+    assert rec2.path == "/user"
+    assert rec2.body_bytes == 448
+
+
+def test_sensitive_exposure_detects_real_200_and_suppresses_spa_fallback_and_gateway_stub():
+    records = [
+        parse_access_hit(_mk_hit(body_bytes=448, request="GET /user?account=zzzzzzzzz HTTP/1.1")),
+        parse_access_hit(_mk_hit(ip="198.51.100.51", body_bytes=100, request="GET /user?account=zzzzzzzzz HTTP/1.1")),
+        parse_access_hit(_mk_hit(ip="198.51.100.52", domain="_", body_bytes=87173, request="GET /.env HTTP/1.1")),
+        parse_access_hit(_mk_hit(ip="198.51.100.53", domain="_", body_bytes=140454, request="GET /.git/config HTTP/1.1")),
+    ]
+    records = [r for r in records if r is not None]
+
+    findings = evaluate_security_events(records)
+    assert len(findings) == 1
+    assert findings[0].rule_id == "sensitive_exposure"
+    assert findings[0].priority == "P0"
+    assert findings[0].attacker_ip == "198.51.100.48"
+    assert findings[0].body_sizes == [448]
+
+
+def test_block_bypass_alerts_on_non_403_and_ignores_403():
+    records_blocked = [
+        parse_access_hit(_mk_hit(status=403, body_bytes=548)),
+        parse_access_hit(_mk_hit(status=403, body_bytes=548, node="ingress-node-2")),
+    ]
+    assert evaluate_security_events(
+        [r for r in records_blocked if r],
+        blocked_ips={"198.51.100.48"},
+    ) == []
+
+    records_bypassed = [
+        parse_access_hit(
+            _mk_hit(
+                status=400,
+                body_bytes=143,
+                domain="captcha.example.com",
+                request="POST /captcha/validate HTTP/1.1",
+                node="ingress-node-2",
+            )
+        ),
+    ]
+    findings = evaluate_security_events(
+        [r for r in records_bypassed if r],
+        blocked_ips={"198.51.100.48"},
+    )
+    assert len(findings) == 1
+    assert findings[0].rule_id == "block_bypass"
+    assert findings[0].priority == "P0"
+    assert "ingress-node-2" in findings[0].nodes
+
+
+def test_bruteforce_and_exploit_probe_detection_and_markdown_rendering():
+    records = []
+    for _ in range(60):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="198.51.100.48",
+                    domain="captcha.example.com",
+                    request="POST /captcha/validate HTTP/1.1",
+                    status=400,
+                    body_bytes=143,
+                )
+            )
+        )
+    for _ in range(6):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="203.0.113.49",
+                    domain="forum.example.com",
+                    request="GET /utility/convert/data/config.inc.php HTTP/1.1",
+                    status=405,
+                    body_bytes=559,
+                )
+            )
+        )
+
+    findings = evaluate_security_events([r for r in records if r])
+    rule_ids = {f.rule_id for f in findings}
+    assert "bruteforce_abuse" in rule_ids
+    assert "exploit_probe" in rule_ids
+
+    md = format_security_alert_markdown(
+        findings,
+        datetime(2026, 12, 26, 6, 30, tzinfo=UTC),
+        datetime(2026, 12, 26, 6, 35, tzinfo=UTC),
+    )
+    assert "安全探测渗透巡检告警" in md
+    assert "198.51.100.48" in md
+    assert "captcha.example.com" in md
+    assert "203.0.113.49" in md
+
+
+@pytest.mark.asyncio
+async def test_service_run_patrol_and_cooldown_dedup(monkeypatch):
+    store: dict[str, str] = {}
+
+    class _FakeRedis:
+        async def smembers(self, _key):
+            return {b"198.51.100.48"}
+
+        async def get(self, key):
+            return store.get(key)
+
+        async def setex(self, key, _ttl, val):
+            store[key] = val
+            return True
+
+    monkeypatch.setattr("logmind.core.redis.get_redis_client", lambda: _FakeRedis())
+
+    es = MagicMock()
+    es.search = AsyncMock(
+        side_effect=[
+            {"hits": {"hits": [_mk_hit(status=200, body_bytes=448)]}},
+            {"hits": {"hits": []}},
+            {"hits": {"hits": [_mk_hit(status=200, body_bytes=448)]}},
+            {"hits": {"hits": []}},
+        ]
+    )
+
+    svc = SecurityPatrolService()
+    first, _, _ = await svc.run_patrol(
+        window_minutes=5, es_client=es, mark_cooldown=True
+    )
+    assert len(first) == 2
+    assert all(f.priority == "P0" for f in first)
+
+    second, _, _ = await svc.run_patrol(
+        window_minutes=5, es_client=es, mark_cooldown=True
+    )
+    assert second == []
+
+
+@pytest.mark.asyncio
+async def test_p0_only_suppresses_p1_wechat_spam(monkeypatch):
+    from logmind.domain.security_patrol import tasks as sec_tasks
+    from logmind.domain.security_patrol.rules import SecurityFinding
+
+    p1_finding = SecurityFinding(
+        rule_id="exploit_probe",
+        priority="P1",
+        title="普通盲扫",
+        attacker_ip="203.0.113.49",
+        count=10,
+        domains=["forum.example.com"],
+        sample_paths=["GET /config.inc.php"],
+    )
+    now = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        sec_tasks.security_patrol_service,
+        "run_patrol",
+        AsyncMock(return_value=([p1_finding], now, now)),
+    )
+    mock_send = AsyncMock(return_value=True)
+    monkeypatch.setattr(sec_tasks, "send_webhook_notification", mock_send)
+
+    result = await sec_tasks._run_scheduled_security_patrol()
+    assert result["status"] == "logged_only"
+    assert result["notified"] is False
+    mock_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_webhook_failure_does_not_burn_cooldown_and_p1_escalates_to_p0(monkeypatch):
+    from logmind.domain.security_patrol import tasks as sec_tasks
+    from logmind.domain.security_patrol.rules import SecurityFinding
+
+    dedup_key = "logmind:security_patrol:dedup:trading_scraper_abuse:198.51.100.88:market.example.com"
+    store: dict[str, str] = {dedup_key: "P1"}
+
+    class _FakeRedis:
+        async def get(self, key):
+            return store.get(key)
+
+        async def setex(self, key, _ttl, val):
+            store[key] = val
+            return True
+
+    monkeypatch.setattr("logmind.core.redis.get_redis_client", lambda: _FakeRedis())
+
+    svc = SecurityPatrolService()
+    escalated_p0 = SecurityFinding(
+        rule_id="trading_scraper_abuse",
+        priority="P0",
+        title="高流量交易平台接口高频扫货/爬虫抓取",
+        attacker_ip="198.51.100.88",
+        count=1800,
+        domains=["market.example.com"],
+    )
+    fresh = await svc.filter_uncooled([escalated_p0])
+    assert len(fresh) == 1
+
+    now = datetime(2026, 12, 26, 9, 5, tzinfo=UTC)
+    monkeypatch.setattr(
+        sec_tasks.security_patrol_service,
+        "run_patrol",
+        AsyncMock(return_value=([escalated_p0], now, now)),
+    )
+    monkeypatch.setattr(sec_tasks, "send_webhook_notification", AsyncMock(return_value=False))
+    res_fail = await sec_tasks._run_scheduled_security_patrol()
+    assert res_fail["notified"] is False
+    assert store[dedup_key] == "P1"
+
+    monkeypatch.setattr(sec_tasks, "send_webhook_notification", AsyncMock(return_value=True))
+    res_ok = await sec_tasks._run_scheduled_security_patrol()
+    assert res_ok["notified"] is True
+    assert store[dedup_key] == "P0"
+
+
+def test_financial_internal_and_doc_exposure_rules():
+    records = [
+        parse_access_hit(_mk_hit(ip="10.20.30.7", domain="pay.module.example.com", request="GET /order HTTP/1.1", status=200, body_bytes=320)),
+        parse_access_hit(_mk_hit(ip="203.0.113.30", domain="interface.market.example.com", request="GET /Payment/CheckUserRole?sign=abc HTTP/1.1", status=200, body_bytes=56)),
+        parse_access_hit(_mk_hit(ip="203.0.113.201", domain="interface.pay.example.com", request="POST /ThirdPartyPayment/CallBack/ HTTP/1.1", status=200, body_bytes=4)),
+        parse_access_hit(_mk_hit(ip="203.0.113.30", domain="pay.module.example.com", request="GET /order HTTP/1.1", status=200, body_bytes=320)),
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="pay.module.example.com", node="nginx-node-1", request="GET /order HTTP/1.1", status=200, body_bytes=320)),
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /swagger-ui.html HTTP/1.1", status=200, body_bytes=140454)),
+        parse_access_hit(_mk_hit(ip="198.51.100.9", domain="api-billing.example.com", request="GET /v2/api-docs HTTP/1.1", status=200, body_bytes=2840)),
+    ]
+    findings = evaluate_security_events(
+        [r for r in records if r],
+        allowlist_ips="203.0.113.30",
+        financial_domains=_TEST_FIN_DOMAINS,
+        internal_domains=_TEST_INTERNAL_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    by_rule = {f.rule_id: f for f in findings}
+    assert "financial_internal_exposure" in by_rule
+    assert by_rule["financial_internal_exposure"].priority == "P0"
+    assert by_rule["financial_internal_exposure"].attacker_ip == "198.51.100.147"
+
+    assert "financial_doc_exposure" in by_rule
+    assert by_rule["financial_doc_exposure"].priority == "P0"
+    assert by_rule["financial_doc_exposure"].attacker_ip == "198.51.100.9"
+    assert by_rule["financial_doc_exposure"].body_sizes == [2840]
+
+
+def test_financial_targeted_probe_elevates_to_p0_without_duplicate_p1():
+    records = [
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /swagger-ui.html HTTP/1.1", status=200, body_bytes=140454)),
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /v2/api-docs HTTP/1.1", status=200, body_bytes=140454)),
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /druid/index.html HTTP/1.1", status=200, body_bytes=140454)),
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /pay?id=1%20UNION%20SELECT HTTP/1.1", status=400, body_bytes=95)),
+    ]
+    findings = evaluate_security_events(
+        [r for r in records if r],
+        financial_domains=_TEST_FIN_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    rule_ids = [f.rule_id for f in findings]
+    assert rule_ids == ["financial_targeted_probe"]
+    assert findings[0].priority == "P0"
+    assert "external-ingress-nginx" in findings[0].recommendation
+
+
+def test_financial_verify_400_and_callback_abuse_respects_normal_user_typos():
+    records = []
+    for _ in range(4):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="203.0.113.161",
+                    domain="api.pay.example.com",
+                    node="nginx-node-1",
+                    request="POST /walletpay/Recharge/uid/order1?validate_code=8299 HTTP/1.1",
+                    status=400,
+                    body_bytes=26,
+                )
+            )
+        )
+    for _ in range(22):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="203.0.113.55",
+                    domain="api.pay.example.com",
+                    node="nginx-node-1",
+                    request="POST /walletpay/Recharge/uid/order1?validate_code=0001 HTTP/1.1",
+                    status=400,
+                    body_bytes=26,
+                )
+            )
+        )
+    for _ in range(15):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="203.0.113.1",
+                    domain="api-billing.example.com",
+                    request="POST /pay/channel/notify HTTP/1.1",
+                    status=200,
+                    body_bytes=7,
+                )
+            )
+        )
+    for _ in range(12):
+        records.append(
+            parse_access_hit(
+                _mk_hit(
+                    ip="198.51.100.77",
+                    domain="api-billing.example.com",
+                    request="POST /pay/channel/notify HTTP/1.1",
+                    status=400,
+                    body_bytes=64,
+                )
+            )
+        )
+
+    findings = evaluate_security_events(
+        [r for r in records if r],
+        financial_domains=_TEST_FIN_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    by_ip = {f.attacker_ip: f for f in findings}
+    assert "203.0.113.161" not in by_ip
+    assert "203.0.113.1" not in by_ip
+    assert by_ip["203.0.113.55"].rule_id == "financial_abuse_bruteforce"
+    assert by_ip["203.0.113.55"].priority == "P0"
+    assert by_ip["198.51.100.77"].rule_id == "financial_callback_probe"
+    assert by_ip["198.51.100.77"].priority == "P0"
+
+
+@pytest.mark.asyncio
+async def test_trading_scraper_es_aggregation_p1_and_p0(monkeypatch):
+    from logmind.core import config as cfg_mod
+
+    class _FakeRedis:
+        async def smembers(self, _key):
+            return set()
+
+        async def get(self, _key):
+            return None
+
+        async def setex(self, _key, _ttl, _val):
+            return True
+
+    monkeypatch.setattr("logmind.core.redis.get_redis_client", lambda: _FakeRedis())
+    custom_settings = cfg_mod.Settings(
+        _env_file=None,
+        security_patrol_trading_domains=_TEST_TRADING_DOMAINS,
+        security_patrol_trading_scraper_terms="GetItemDetail,BuyGrid,ServerList",
+    )
+    monkeypatch.setattr("logmind.domain.security_patrol.detector.get_settings", lambda: custom_settings)
+
+    es = MagicMock()
+    es.search = AsyncMock(
+        side_effect=[
+            {"hits": {"hits": []}},
+            {"hits": {"hits": []}},
+            {
+                "aggregations": {
+                    "by_ip": {
+                        "buckets": [
+                            {
+                                "key": "198.51.100.163",
+                                "doc_count": 420,
+                                "top_domains": {"buckets": [{"key": "market.example.com", "doc_count": 420}]},
+                            },
+                            {
+                                "key": "198.51.100.11",
+                                "doc_count": 1850,
+                                "top_domains": {"buckets": [{"key": "market.example.com", "doc_count": 1850}]},
+                            },
+                        ]
+                    }
+                }
+            },
+        ]
+    )
+
+    svc = SecurityPatrolService()
+    findings, _, _ = await svc.run_patrol(window_minutes=5, es_client=es)
+    by_ip = {f.attacker_ip: f for f in findings}
+    assert by_ip["198.51.100.163"].priority == "P1"
+    assert by_ip["198.51.100.11"].priority == "P0"
+    assert by_ip["198.51.100.11"].rule_id == "trading_scraper_abuse"

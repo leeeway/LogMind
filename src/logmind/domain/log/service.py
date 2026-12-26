@@ -3,7 +3,7 @@ Log Domain — ES Query Service
 
 Handles log retrieval, search, and aggregation from Elasticsearch.
 Supports arbitrary index patterns (per user requirement: indexes named by site).
-Supports Enterprise Filebeat log format with gy.* fields and data-stream indices.
+Supports structured Filebeat log format and data-stream indices.
 
 Language-aware log parsing:
   - Java (K8s): level from gy.filetype (error.log, info.log, etc.)
@@ -377,7 +377,7 @@ class LogService:
         if request.container_name:
             filter_clauses.append({"term": {"kubernetes.container.name": request.container_name}})
 
-        # Enterprise gy.* field filters
+        # Structured domain / filetype field filters
         if request.domain:
             if "." in request.domain:
                 # Exact domain like "stage-account-login-service.example.com"
@@ -426,7 +426,7 @@ class LogService:
                     source=source,
                     kubernetes=source.get("kubernetes", {}),
                     raw=source,
-                    # Enterprise metadata
+                    # Service metadata
                     domain=gy_meta.get("domain", ""),
                     pod_name=gy_meta.get("pod_name", ""),
                     branch=gy_meta.get("branch", ""),

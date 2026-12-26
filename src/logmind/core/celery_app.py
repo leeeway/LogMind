@@ -35,6 +35,7 @@ celery_app.conf.update(
         "logmind.domain.analysis.tasks.*": {"queue": "analysis"},
         "logmind.domain.alert.tasks.*": {"queue": "alert"},
         "logmind.domain.http_access.tasks.*": {"queue": "alert"},
+        "logmind.domain.security_patrol.tasks.*": {"queue": "alert"},
         "logmind.domain.dashboard.tasks.*": {"queue": "alert"},
         "logmind.domain.rag.tasks.*": {"queue": "rag"},
     },
@@ -45,6 +46,7 @@ celery_app.autodiscover_tasks([
     "logmind.domain.analysis",
     "logmind.domain.alert",
     "logmind.domain.http_access",
+    "logmind.domain.security_patrol",
     "logmind.domain.dashboard",
     "logmind.domain.rag",
     "logmind.domain.tenant",
@@ -74,6 +76,12 @@ celery_app.conf.beat_schedule = {
     "scheduled-http-access-patrol": {
         "task": "logmind.domain.http_access.tasks.scheduled_http_access_patrol",
         "schedule": crontab(minute=f"*/{settings.http_access_window_minutes}"),
+        "options": {"queue": "alert"},
+    },
+    # Automated security probing & blocked-IP bypass patrol (no-op until enabled)
+    "scheduled-security-patrol": {
+        "task": "logmind.domain.security_patrol.tasks.scheduled_security_patrol",
+        "schedule": crontab(minute=f"*/{settings.security_patrol_window_minutes}"),
         "options": {"queue": "alert"},
     },
     "cleanup-http-access-metrics": {

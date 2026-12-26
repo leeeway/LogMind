@@ -17,7 +17,7 @@ def delivery_env(monkeypatch):
         log_count=1,
         alerts_fired=[
             {
-                "severity": "warning",
+                "severity": "critical",
                 "content": "GetUser 抛出 NullReferenceException",
                 "alertable": True,
             }
@@ -108,7 +108,7 @@ async def test_failed_send_remains_pending_and_retries_without_ai(delivery_env, 
 @pytest.mark.asyncio
 async def test_partial_delivery_only_retries_unsent_alert(delivery_env, monkeypatch):
     task, _, _, ctx = delivery_env
-    ctx.alerts_fired.append({"severity": "warning", "content": "second", "alertable": True})
+    ctx.alerts_fired.append({"severity": "critical", "content": "second", "alertable": True})
     task.query_params = json.dumps(
         {"delivery": {"state": "failed", "sent": [0], "context": snapshot(ctx)}}
     )
@@ -205,7 +205,23 @@ def test_distinct_findings_keep_highest_priority_and_indicate_more():
     )
     assert len(result) == 1
     assert result[0]["severity"] == "critical"
-    assert "另有 1 项" in result[0]["content"]
+    assert result[0]["content"] == "数据库写入失败"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("severity", ["info", "warning", "error", None])
+async def test_old_noncritical_checkpoint_is_suppressed(delivery_env, monkeypatch, severity):
+    task, _, _, ctx = delivery_env
+    ctx.alerts_fired[0]["severity"] = severity
+    task.query_params = json.dumps(
+        {"delivery": {"state": "failed", "sent": [], "context": snapshot(ctx)}}
+    )
+    send = AsyncMock()
+    monkeypatch.setattr("logmind.domain.analysis.tasks._send_ai_alerts", send)
+    await deliver("task")
+    assert json.loads(task.query_params)["delivery"]["state"] == "suppressed"
+    assert task.status == "completed"
+    send.assert_not_called()
 
 
 @pytest.mark.asyncio

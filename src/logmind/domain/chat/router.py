@@ -287,16 +287,8 @@ async def send_message(
     biz_lines = await chat_service._load_business_lines(user.tenant_id, db)
     service_list_items = []
     for b in biz_lines:
-        domain = ""
         idx = b.es_index_pattern or ""
-        if ".example.com" in idx:
-            d = idx.rstrip("*").rstrip("-")
-            for pfx in ("master-", "develop-", ".ds-master-", ".ds-develop-"):
-                if d.startswith(pfx):
-                    d = d[len(pfx):]
-                    break
-            if ".example.com" in d:
-                domain = d.split(".example.com")[0] + ".example.com"
+        domain = chat_service._extract_domain_from_index_pattern(idx) or ""
         domain_hint = f", 域名: {domain}" if domain else ""
         service_list_items.append(
             f"- {b.name} (索引: {b.es_index_pattern}, 语言: {b.language}{domain_hint})"

@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     patrol_inflight_ttl_seconds: int = 600
 
     # ── Elasticsearch ────────────────────────────────────
-    es_hosts: str = "http://192.0.2.101:9200"
+    es_hosts: str = "http://localhost:9200"
     es_username: str = ""
     es_password: str = ""
     es_verify_certs: bool = False
@@ -91,16 +91,46 @@ class Settings(BaseSettings):
 
     # ── OIDC SSO ─────────────────────────────────────────
     oidc_enabled: bool = False
-    oidc_issuer: str = ""              # https://mdm.example.dev
+    oidc_issuer: str = ""              # e.g. https://sso.example.com
     oidc_client_id: str = ""
     oidc_client_secret: str = ""
-    oidc_redirect_uri: str = ""        # https://logmind.example.dev/api/v1/auth/oidc/callback
+    oidc_redirect_uri: str = ""        # e.g. https://logmind.example.com/api/v1/auth/oidc/callback
     oidc_scopes: str = "openid email profile"
     oidc_auto_register: bool = True    # Auto-create user on first OIDC login
 
     # ── Global Nginx / Ingress Access Patrol ─────────────
     # This patrol is intentionally independent from the business_line table.
     http_access_patrol_enabled: bool = False
+
+    # ── Automated Security Probing & Block-Bypass Patrol ──
+    security_patrol_enabled: bool = False
+    security_patrol_p0_only: bool = True
+    security_patrol_window_minutes: int = 5
+    security_patrol_cooldown_minutes: int = 60
+    security_patrol_webhook_url: str = ""
+    security_patrol_allowlist_ips: str = ""
+    security_patrol_financial_domains: str = ""
+    security_patrol_internal_domains: str = ""
+    security_patrol_trading_domains: str = ""
+    security_patrol_ingress_domains: str = ""
+    security_patrol_spa_fallback_domains: str = ""
+    security_patrol_ignored_hosts: str = ""
+    security_patrol_ingress_node_prefixes: str = "ingress"
+    security_patrol_extra_sensitive_paths: str = ""
+    security_patrol_extra_ingress_terms: str = ""
+    security_patrol_trading_scraper_terms: str = ""
+    security_patrol_ingress_index: str = "ingress-nginx-master-external-log*"
+    security_patrol_nginx_index: str = "nginx-log-json*"
+    security_patrol_bruteforce_threshold: int = 50
+    security_patrol_bruteforce_p0_threshold: int = 500
+    security_patrol_exploit_threshold: int = 5
+    security_patrol_financial_probe_threshold: int = 3
+    security_patrol_financial_verify_400_threshold: int = 20
+    security_patrol_financial_write_err_threshold: int = 10
+    security_patrol_financial_write_hits_threshold: int = 50
+    security_patrol_financial_callback_err_threshold: int = 10
+    security_patrol_trading_scraper_p1_threshold: int = 300
+    security_patrol_trading_scraper_p0_threshold: int = 1500
     http_access_notification_enabled: bool = False
     # WeCom is an interruption channel: keep ordinary P1 candidates in the
     # backend and notify only critical-role or clearly severe incidents.
@@ -110,7 +140,7 @@ class Settings(BaseSettings):
     http_access_indexes: str = (
         "nginx-log-json,ingress-nginx-master-external-log"
     )
-    http_access_allowed_suffixes: str = "example.com,example.net,example.io,example.org"
+    http_access_allowed_suffixes: str = ""
     http_access_window_minutes: int = 5
     http_access_webhook_url: str = ""
     http_access_tenant_id: str = ""

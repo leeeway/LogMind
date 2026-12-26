@@ -50,7 +50,7 @@ class LogEntry(BaseSchema):
     kubernetes: dict = Field(default_factory=dict)
     raw: dict = Field(default_factory=dict)
 
-    # Enterprise gy.* business metadata
+    # Structured service metadata
     domain: str = Field("", description="Site domain from gy.domain")
     pod_name: str = Field("", description="Pod name from gy.podname")
     branch: str = Field("", description="Code branch from gy.branch")

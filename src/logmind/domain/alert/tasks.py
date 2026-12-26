@@ -32,7 +32,8 @@ def fast_patrol_core_services():
     Batches lightweight error-count probes per data source via ES `_msearch`
     (or parallel keep-alive probes for Kibana Proxy) and only dispatches
     `patrol_single_business_line` for core services that actually have errors
-    in the latest window.
+    in the latest window — keeping ES overhead minimal while cutting detection
+    latency from minutes to seconds.
     """
     from logmind.core.config import get_settings
 
@@ -325,8 +326,21 @@ async def _patrol_single(business_line_id: str):
         since = now - timedelta(minutes=settings.effective_anomaly_window_minutes)
         if previous and previous.time_to:
             last = previous.time_to.replace(tzinfo=timezone.utc) if previous.time_to.tzinfo is None else previous.time_to
-            since = min(since, last - timedelta(minutes=settings.analysis_patrol_overlap_minutes))
+            overlap_since = last - timedelta(minutes=settings.analysis_patrol_overlap_minutes)
+            # Advance watermark forward from the previous scan (keeping only the configured overlap)
+            # instead of pulling `since` back to `now - anomaly_window` and re-alerting old logs.
+            if overlap_since < now:
+                since = overlap_since
         since = max(since, now - timedelta(minutes=settings.analysis_patrol_max_catchup_minutes))
+        # Evaluate user-defined keyword AlertRules independently of AI anomaly/critical gates
+        try:
+            await _evaluate_keyword_alert_rules(session, biz, since, now)
+        except Exception as kw_err:
+            logger.warning(
+                "keyword_alert_rules_eval_failed",
+                business_line=biz.name,
+                error=f"{type(kw_err).__name__}: {kw_err}",
+            )
         # Inspect content as well as configured language: mislabelled C# sites
         # must not miss exceptions. The parser requires .NET/SDK evidence.
         biz_ds_id = getattr(biz, "data_source_id", None)
@@ -428,6 +442,7 @@ async def _patrol_single(business_line_id: str):
                 z_score=anomaly.z_score,
             )
 
+            # Phase-1 Instant Flash Alert (does not wait for LLM inference)
             try:
                 await _maybe_send_flash_alert(
                     biz=biz,
@@ -668,6 +683,173 @@ async def _fire_predictive_alert(biz, prediction, now, session):
     )
 
 
+async def _evaluate_keyword_alert_rules(session, biz, since: datetime, now: datetime) -> int:
+    """
+    Evaluate active `keyword` AlertRules for a business line during patrol.
+
+    Keyword rules bypass the AI concrete_fault / critical gates so high-value
+    business validation errors (e.g. unresolved SMS template placeholders)
+    trigger immediate webhook notifications with per-rule cooldown deduplication.
+    """
+    from sqlalchemy import select
+
+    import inspect
+
+    from logmind.core.elasticsearch import get_es_client, get_log_client
+    from logmind.domain.alert.channels.webhook import notify_keyword_rule_alert
+    from logmind.domain.alert.models import AlertHistory, AlertRule
+
+    rules = (
+        await session.execute(
+            select(AlertRule).where(
+                AlertRule.business_line_id == biz.id,
+                AlertRule.is_active == True,
+                AlertRule.rule_type == "keyword",
+            )
+        )
+    ).scalars().all()
+
+    if not rules:
+        return 0
+
+    biz_ds_id = getattr(biz, "data_source_id", None)
+    es = await get_log_client(biz_ds_id) if biz_ds_id else get_es_client()
+    if inspect.isawaitable(es):
+        es = await es
+    fired_count = 0
+
+    for rule in rules:
+        try:
+            cond = json.loads(rule.conditions or "{}")
+        except Exception:
+            cond = {}
+
+        raw_keywords = cond.get("keywords")
+        if isinstance(raw_keywords, str):
+            keywords = [raw_keywords.strip()] if raw_keywords.strip() else []
+        elif isinstance(raw_keywords, list):
+            keywords = [str(k).strip() for k in raw_keywords if str(k).strip()]
+        else:
+            single = str(cond.get("keyword") or "").strip()
+            keywords = [single] if single else []
+
+        if not keywords:
+            continue
+
+        min_count = max(int(cond.get("min_count", 1)), 1)
+        cooldown_minutes = max(int(cond.get("cooldown_minutes", 15)), 1)
+
+        recent = (
+            await session.execute(
+                select(AlertHistory)
+                .where(
+                    AlertHistory.alert_rule_id == rule.id,
+                    AlertHistory.fired_at >= now - timedelta(minutes=cooldown_minutes),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if recent is not None:
+            logger.debug(
+                "keyword_rule_cooldown_skip",
+                rule_id=rule.id,
+                rule_name=rule.name,
+                business_line=biz.name,
+            )
+            continue
+
+        query = {
+            "size": 5,
+            "timeout": "6s",
+            "_source": ["message", "content", "msg", "@timestamp"],
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": since.isoformat(), "lt": now.isoformat()}}},
+                        {
+                            "bool": {
+                                "should": [{"match_phrase": {"message": kw}} for kw in keywords],
+                                "minimum_should_match": 1,
+                            }
+                        },
+                    ]
+                }
+            },
+        }
+
+        resp = await es.search(index=biz.es_index_pattern, body=query)
+        hits_obj = resp.get("hits", {})
+        total_raw = hits_obj.get("total", 0)
+        total = total_raw.get("value", 0) if isinstance(total_raw, dict) else int(total_raw or 0)
+        if total < min_count:
+            continue
+
+        samples = []
+        for hit in hits_obj.get("hits", []):
+            src = hit.get("_source", {})
+            msg = src.get("message") or src.get("content") or src.get("msg") or ""
+            if msg:
+                samples.append(str(msg))
+
+        webhook_url = biz.webhook_url
+        try:
+            channels = json.loads(rule.notify_channels or "[]")
+            if isinstance(channels, list):
+                for ch in channels:
+                    if isinstance(ch, str) and ch.startswith("http"):
+                        webhook_url = ch
+                        break
+                    if isinstance(ch, dict) and ch.get("webhook_url"):
+                        webhook_url = ch["webhook_url"]
+                        break
+        except Exception:
+            pass
+
+        notify_ok = await notify_keyword_rule_alert(
+            rule_name=rule.name,
+            business_line=biz.name,
+            severity=rule.severity or "critical",
+            keywords=keywords,
+            hit_count=total,
+            samples=samples,
+            time_from=since,
+            time_to=now,
+            webhook_url=webhook_url,
+        )
+
+        priority = "P1" if (rule.severity or "").lower() in ("critical", "error") else "P2"
+        summary_msg = f"[关键词告警:{rule.name}] {biz.name} 命中 {total} 条 ({', '.join(keywords)})"
+        session.add(
+            AlertHistory(
+                alert_rule_id=rule.id,
+                analysis_task_id=None,
+                tenant_id=biz.tenant_id,
+                business_line_id=biz.id,
+                status="fired",
+                severity=rule.severity or "critical",
+                message=summary_msg,
+                notify_result=json.dumps({"status": "sent" if notify_ok else "failed"}),
+                fired_at=now,
+                priority=priority,
+                alert_type="keyword",
+            )
+        )
+        await session.flush()
+        await session.commit()
+        fired_count += 1
+        logger.info(
+            "keyword_rule_alert_fired",
+            rule_id=rule.id,
+            rule_name=rule.name,
+            business_line=biz.name,
+            hit_count=total,
+            notify_ok=notify_ok,
+        )
+
+    return fired_count
+
+
 async def _maybe_send_flash_alert(
     biz,
     anomaly,
@@ -699,6 +881,7 @@ async def _maybe_send_flash_alert(
     if not webhook_url:
         return False
 
+    # Per-service cooldown to prevent flash alert storms
     cooldown_sec = max(int(getattr(settings, "analysis_flash_alert_cooldown_minutes", 15)), 1) * 60
     try:
         from logmind.core.redis import get_redis_client

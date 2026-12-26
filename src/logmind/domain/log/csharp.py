@@ -45,11 +45,13 @@ _DOTNET_PREFIXES = (
     "System.",
     "Microsoft.",
     "Newtonsoft.",
-    "App.",
+    "StackExchange.",
+    "FreeRedis.",
     "BeIT.",
     "ZooKeeperNet.",
     "log4net.",
 )
+_PASCAL_CSHARP_NS_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)+")
 
 
 def _is_valid_exception_token(token: str) -> bool:
@@ -124,15 +126,23 @@ def _parse_dotnet_cached(text: str) -> DotnetEvent:
     if not found_exceptions and level in {"ERROR", "FATAL", "CRITICAL"}:
         if "超时时间已到" in content or "在操作完成之前超时时间已过或服务器未响应" in content:
             found_exceptions.append("System.Data.SqlClient.SqlException")
-        elif header_logger.startswith("App.") and "执行错误:" in content:
+        elif _PASCAL_CSHARP_NS_RE.match(header_logger) and "执行错误:" in content:
             found_exceptions.append("System.Data.SqlClient.SqlException")
     exceptions = tuple(dict.fromkeys(found_exceptions))
     rendered = f"{method} - {content}" if payload and method else content
     is_dotnet = bool(
         (payload and payload.get("methodName"))
-        or any(e.startswith(_DOTNET_PREFIXES) for e in exceptions)
-        or any(f.startswith(_DOTNET_PREFIXES) for f in frames)
-        or (header_logger and (header_logger == "LogModule" or header_logger.startswith(_DOTNET_PREFIXES) or header_logger.endswith("OnException")))
+        or any(e.startswith(_DOTNET_PREFIXES) or _PASCAL_CSHARP_NS_RE.match(e) for e in exceptions)
+        or any(f.startswith(_DOTNET_PREFIXES) or _PASCAL_CSHARP_NS_RE.match(f) for f in frames)
+        or (
+            header_logger
+            and (
+                header_logger == "LogModule"
+                or header_logger.startswith(_DOTNET_PREFIXES)
+                or bool(_PASCAL_CSHARP_NS_RE.match(header_logger))
+                or header_logger.endswith("OnException")
+            )
+        )
         or ".cs:line " in scan_content
     )
     return DotnetEvent(rendered, level, method, exceptions, frames, is_dotnet)

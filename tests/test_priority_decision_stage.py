@@ -5,7 +5,7 @@ from logmind.domain.analysis.stages.priority_decision import PriorityDecisionSta
 
 
 @pytest.mark.asyncio
-async def test_regression_override_populates_alerts_even_when_base_decision_suppresses(monkeypatch):
+async def test_noncritical_regression_cannot_bypass_notification_filter(monkeypatch):
     async def fake_adjustment(_business_line_id):
         return 0.0
 
@@ -42,9 +42,9 @@ async def test_regression_override_populates_alerts_even_when_base_decision_supp
     result = await PriorityDecisionStage().execute(ctx)
 
     assert result.priority_decision["priority"] == "P0"
-    assert result.priority_decision["should_notify"] is True
-    assert result.priority_decision["should_wake"] is True
-    assert result.alerts_fired == ctx.analysis_results[:1]
+    assert result.priority_decision["should_notify"] is False
+    assert result.priority_decision["should_wake"] is False
+    assert result.alerts_fired == []
 
 
 @pytest.mark.asyncio
@@ -118,6 +118,6 @@ async def test_zero_baseline_spike_and_csharp_concrete_fault_notify_with_default
     ]
     low_freq_res = await PriorityDecisionStage().execute(low_freq_ctx)
     assert low_freq_res.priority_decision["priority"] in ("P0", "P1")
-    assert low_freq_res.priority_decision["should_notify"] is True
-    assert len(low_freq_res.alerts_fired) == 1
+    assert low_freq_res.priority_decision["should_notify"] is False
+    assert low_freq_res.alerts_fired == []
 

@@ -132,13 +132,26 @@ class PriorityDecisionStage(PipelineStage):
             "should_notify", decision.actions.should_notify
         )
 
+        # Priority scores and regression escalation must not turn warning/error
+        # findings into an immediate notification. Keep those in analysis history.
+        critical_results = [r for r in actionable_results if r.get("severity") == "critical"]
+        ctx.alerts_fired = []
+        if not critical_results:
+            ctx.priority_decision.update(
+                should_notify=False,
+                should_wake=False,
+                delay_until_morning=False,
+                reason="仅 critical 级别发送通知，其他分析结果保留在后台",
+            )
+            final_should_notify = False
+
         if final_should_notify:
             alertable_results = [
-                r for r in actionable_results
+                r for r in critical_results
                 if r.get("confidence_score", 0) >= 0.4
             ]
             if not alertable_results and ctx.log_metadata.get("is_regression"):
-                alertable_results = ctx.analysis_results[:1]
+                alertable_results = critical_results[:1]
             ctx.alerts_fired = alertable_results
 
         logger.info("priority_decision_result", priority=ctx.priority_decision.get("priority"),

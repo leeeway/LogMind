@@ -57,7 +57,7 @@ class PipelineContext:
     # Business line language — determines parsing strategy
     language: str = "java"  # java / csharp / python / go / other
 
-    # Enterprise business context
+    # Service deployment metadata context
     domain: str = ""
     branch: str = ""
     image_version: str = ""

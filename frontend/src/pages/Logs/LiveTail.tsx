@@ -107,6 +107,14 @@ const LiveTail: React.FC = () => {
     }
   };
 
+  const resolveWsBase = () => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (window.location.port === '3000') {
+      return `${protocol}//${window.location.hostname}:8000`;
+    }
+    return `${protocol}//${window.location.host}`;
+  };
+
   const resetStream = useCallback(() => {
     logIdsRef.current.clear();
     logIdQueueRef.current = [];
@@ -159,8 +167,7 @@ const LiveTail: React.FC = () => {
     setConnectionState(reconnecting ? 'reconnecting' : 'connecting');
     setErrorMessage(reconnecting ? '连接中断，正在自动重连…' : '');
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsBase = `${protocol}//${window.location.host}`;
+    const wsBase = resolveWsBase();
     const ws = new WebSocket(`${wsBase}/ws/logs/live?token=${encodeURIComponent(token)}`);
     wsRef.current = ws;
 

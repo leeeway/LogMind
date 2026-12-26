@@ -147,8 +147,8 @@ async def test_concrete_dotnet_exception_remains_alertable(monkeypatch):
 
     assert ctx.analysis_results[0]["severity"] == "warning"
     assert ctx.analysis_results[0]["alertable"] is True
-    assert ctx.priority_decision["should_notify"] is True
-    assert ctx.alerts_fired == ctx.analysis_results
+    assert ctx.priority_decision["should_notify"] is False
+    assert ctx.alerts_fired == []
 
 
 @pytest.mark.asyncio

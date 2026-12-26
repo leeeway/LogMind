@@ -124,8 +124,9 @@ def test_ai_analysis_alert_includes_time_range_and_app_url():
 
     assert "## 🔴 LogMind AI 分析告警" in card
     assert "**业务线**: 用户中心" in card
-    assert "**站点**: user.example.dev (正式环境)" in card
-    assert "**语言**: Java" in card
+    assert "**站点**: user.example.dev (正式环境) (Java)" in card
+    assert "请及时处理" not in card
+    assert "登录 LogMind 平台" not in card
     assert "**时间范围**:" in card
     assert "2026-09-05" in card
     assert "(北京时间)" in card

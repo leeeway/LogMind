@@ -275,7 +275,7 @@ asyncio.run(test())
 pg_isready -h 192.0.2.31 -p 31005
 
 # 测试 Redis 连接
-redis-cli -h 192.0.2.40 -p 30002 -a Passw0rd ping
+redis-cli -h 192.0.2.40 -p 30002 -a changeme ping
 ```
 
 ### 6. `logmind-learned-signals` 403 错误

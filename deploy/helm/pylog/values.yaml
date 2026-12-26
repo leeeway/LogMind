@@ -20,10 +20,11 @@ fullnameOverride: ""
 config:
   appEnv: "production"
   debug: false
+  publicAppUrl: "https://logmind.internal.company.com"
 
   # Elasticsearch
   elasticsearch:
-    hosts: "http://192.0.2.101:9200"
+    hosts: "http://elasticsearch:9200"
     username: ""
     password: ""
     verifyCerts: false
@@ -55,6 +56,30 @@ config:
   wechat:
     enabled: false
     webhookUrl: ""
+
+  # Global Nginx / Ingress Access Patrol
+  httpAccess:
+    patrolEnabled: false
+    notificationEnabled: false
+    aiEnabled: true
+    indexes: "nginx-log-json,ingress-nginx-master-external-log"
+    allowedSuffixes: ""
+    windowMinutes: 5
+    webhookUrl: ""
+    tenantId: ""
+    metricsIndex: "logmind-http-access-metrics-v1"
+    metricsRetentionDays: 90
+    baselineDays: 7
+    dedupMinutes: 30
+    ingress4xxMinCount: 20
+    ingress4xxMinRate: 0.10
+    routeBaselineMinSamples: 6
+    routeBaselineMinDays: 3
+    routeBaselineRateMultiplier: 2.0
+    routeBaselineRateDelta: 0.10
+    runHistoryLimit: 288
+    maxNotificationSites: 5
+    sampleSize: 20
 
   # AI Cost Control
   analysis:
