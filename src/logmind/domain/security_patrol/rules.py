@@ -295,6 +295,35 @@ def is_spa_fallback_false_positive(
     return False
 
 
+def _is_multi_path_same_size_spa_fallback(
+    recs: list[AccessRecord],
+    *,
+    max_size_spread: int = 24,
+) -> bool:
+    """Detect SPA ``try_files $uri /index.html`` fallback across >=2 distinct probe paths.
+
+    Real files like ``/.env``, ``/.git/config``, and ``/actuator/env`` (or
+    ``/swagger-ui.html`` vs ``/v2/api-docs``) never return virtually identical
+    byte lengths, whereas a static SPA frontend returns the exact same
+    ``index.html`` (with <=24B gzip variance) for every unknown path.
+    """
+    by_domain: dict[str, list[AccessRecord]] = defaultdict(list)
+    for r in recs:
+        by_domain[r.domain].append(r)
+
+    if not by_domain:
+        return False
+
+    for dom_recs in by_domain.values():
+        distinct_paths = {r.path.lower() for r in dom_recs}
+        if len(distinct_paths) < 2:
+            return False
+        sizes = [r.body_bytes for r in dom_recs]
+        if max(sizes) - min(sizes) > max_size_spread:
+            return False
+    return True
+
+
 def _block_location_hint(
     domains: list[str],
     nodes: list[str],
@@ -435,6 +464,8 @@ def evaluate_security_events(
     for ip, recs in sensitive_by_ip.items():
         if len(recs) < sensitive_threshold:
             continue
+        if _is_multi_path_same_size_spa_fallback(recs):
+            continue
         domains = [d for d, _ in Counter(r.domain for r in recs).most_common(5)]
         paths = [p for p, _ in Counter(f"{r.method} {r.path}" for r in recs).most_common(3)]
         nodes = [n for n, _ in Counter(r.node for r in recs if r.node).most_common(5)]
@@ -540,6 +571,8 @@ def evaluate_security_events(
                 fin_doc_by_ip[rec.client_ip].append(rec)
 
         for ip, recs in fin_doc_by_ip.items():
+            if _is_multi_path_same_size_spa_fallback(recs):
+                continue
             domains = [d for d, _ in Counter(r.domain for r in recs).most_common(5)]
             paths = [p for p, _ in Counter(f"{r.method} {r.path}" for r in recs).most_common(3)]
             nodes = [n for n, _ in Counter(r.node for r in recs if r.node).most_common(5)]

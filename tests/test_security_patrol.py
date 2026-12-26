@@ -88,6 +88,27 @@ def test_sensitive_exposure_detects_real_200_and_suppresses_spa_fallback_and_gat
     assert findings[0].body_sizes == [448]
 
 
+def test_multi_path_same_size_spa_fallback_is_suppressed_while_real_leaks_alert():
+    # Unknown Vite/Vue SPA site returning same index.html (~323-333B gzipped) for 3 distinct probe paths -> MUST NOT alert
+    spa_records = [
+        parse_access_hit(_mk_hit(ip="198.51.100.16", domain="support.example.com", request="GET /.env HTTP/1.1", status=200, body_bytes=323)),
+        parse_access_hit(_mk_hit(ip="198.51.100.16", domain="support.example.com", request="GET /.git/config HTTP/1.1", status=200, body_bytes=333)),
+        parse_access_hit(_mk_hit(ip="198.51.100.16", domain="support.example.com", request="GET /actuator/env HTTP/1.1", status=200, body_bytes=323)),
+    ]
+    assert evaluate_security_events([r for r in spa_records if r]) == []
+
+    # Distinct real leaks (different sizes: 412B .env vs 1890B /actuator/env) -> MUST still trigger P0
+    real_records = [
+        parse_access_hit(_mk_hit(ip="198.51.100.17", domain="api.example.com", request="GET /.env HTTP/1.1", status=200, body_bytes=412)),
+        parse_access_hit(_mk_hit(ip="198.51.100.17", domain="api.example.com", request="GET /actuator/env HTTP/1.1", status=200, body_bytes=1890)),
+    ]
+    findings = evaluate_security_events([r for r in real_records if r])
+    assert len(findings) == 1
+    assert findings[0].rule_id == "sensitive_exposure"
+    assert findings[0].priority == "P0"
+    assert findings[0].attacker_ip == "198.51.100.17"
+
+
 def test_block_bypass_alerts_on_non_403_and_ignores_403():
     records_blocked = [
         parse_access_hit(_mk_hit(status=403, body_bytes=548)),
