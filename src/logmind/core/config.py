@@ -124,7 +124,9 @@ class Settings(BaseSettings):
     security_patrol_bruteforce_threshold: int = 50
     security_patrol_bruteforce_p0_threshold: int = 500
     security_patrol_exploit_threshold: int = 5
-    security_patrol_financial_probe_threshold: int = 3
+    security_patrol_financial_probe_threshold: int = 5
+    security_patrol_financial_probe_p0_threshold: int = 30
+    security_patrol_min_exposure_body_bytes: int = 128
     security_patrol_financial_verify_400_threshold: int = 20
     security_patrol_financial_write_err_threshold: int = 10
     security_patrol_financial_write_hits_threshold: int = 50

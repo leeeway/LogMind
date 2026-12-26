@@ -97,6 +97,13 @@ def test_multi_path_same_size_spa_fallback_is_suppressed_while_real_leaks_alert(
     ]
     assert evaluate_security_events([r for r in spa_records if r]) == []
 
+    # Short <128B auth/sign-error JSON stub (e.g. 60B/65B) -> MUST NOT alert as leak
+    stub_records = [
+        parse_access_hit(_mk_hit(ip="198.51.100.18", domain="api-partner.example.com", request="GET /actuator/env HTTP/1.1", status=200, body_bytes=60)),
+        parse_access_hit(_mk_hit(ip="198.51.100.18", domain="api-partner.example.com", request="GET /actuator/env HTTP/1.1", status=200, body_bytes=65)),
+    ]
+    assert evaluate_security_events([r for r in stub_records if r]) == []
+
     # Distinct real leaks (different sizes: 412B .env vs 1890B /actuator/env) -> MUST still trigger P0
     real_records = [
         parse_access_hit(_mk_hit(ip="198.51.100.17", domain="api.example.com", request="GET /.env HTTP/1.1", status=200, body_bytes=412)),
@@ -327,22 +334,33 @@ def test_financial_internal_and_doc_exposure_rules():
     assert by_rule["financial_doc_exposure"].body_sizes == [2840]
 
 
-def test_financial_targeted_probe_elevates_to_p0_without_duplicate_p1():
-    records = [
-        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /swagger-ui.html HTTP/1.1", status=200, body_bytes=140454)),
-        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /v2/api-docs HTTP/1.1", status=200, body_bytes=140454)),
-        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /druid/index.html HTTP/1.1", status=200, body_bytes=140454)),
-        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /pay?id=1%20UNION%20SELECT HTTP/1.1", status=400, body_bytes=95)),
+def test_financial_targeted_probe_is_p1_for_driveby_and_p0_for_sustained():
+    # Drive-by 6x 404 scan -> P1 only (logged, no WeCom P0 spam)
+    driveby = [
+        parse_access_hit(_mk_hit(ip="198.51.100.147", domain="api-billing.example.com", request="GET /swagger-ui.html HTTP/1.1", status=404, body_bytes=162))
+        for _ in range(6)
     ]
-    findings = evaluate_security_events(
-        [r for r in records if r],
+    findings_p1 = evaluate_security_events(
+        [r for r in driveby if r],
         financial_domains=_TEST_FIN_DOMAINS,
         ingress_domains=_TEST_INGRESS_DOMAINS,
     )
-    rule_ids = [f.rule_id for f in findings]
-    assert rule_ids == ["financial_targeted_probe"]
-    assert findings[0].priority == "P0"
-    assert "external-ingress-nginx" in findings[0].recommendation
+    assert [f.rule_id for f in findings_p1] == ["financial_targeted_probe"]
+    assert findings_p1[0].priority == "P1"
+
+    # Sustained 32x targeted scan in 5m -> escalates to P0 without duplicate P1
+    sustained = [
+        parse_access_hit(_mk_hit(ip="198.51.100.148", domain="api-billing.example.com", request="GET /pay?id=1%20UNION%20SELECT HTTP/1.1", status=400, body_bytes=95))
+        for _ in range(32)
+    ]
+    findings_p0 = evaluate_security_events(
+        [r for r in sustained if r],
+        financial_domains=_TEST_FIN_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    assert [f.rule_id for f in findings_p0] == ["financial_targeted_probe"]
+    assert findings_p0[0].priority == "P0"
+    assert "external-ingress-nginx" in findings_p0[0].recommendation
 
 
 def test_financial_verify_400_and_callback_abuse_respects_normal_user_typos():

@@ -283,10 +283,13 @@ def is_spa_fallback_false_positive(
     record: AccessRecord,
     fallback_sizes: frozenset[int] = DEFAULT_FALLBACK_BODY_SIZES,
     spa_fallback_domains: frozenset[str] = frozenset({"_"}),
+    min_real_body_bytes: int = 128,
 ) -> bool:
-    """Return True if a 200 response is a known SPA fallback HTML or gateway error stub."""
+    """Return True if a 200 response is a short auth-error stub or SPA fallback HTML."""
     if record.status != 200:
         return False
+    if record.body_bytes < min_real_body_bytes:
+        return True
     if record.domain == "_" or record.domain in spa_fallback_domains:
         if record.body_bytes in fallback_sizes or record.body_bytes in EXTENDED_SPA_FALLBACK_SIZES:
             return True
@@ -386,7 +389,9 @@ def evaluate_security_events(
     bruteforce_p0_threshold: int = 500,
     exploit_threshold: int = 5,
     sensitive_threshold: int = 1,
-    financial_probe_threshold: int = 3,
+    financial_probe_threshold: int = 5,
+    financial_probe_p0_threshold: int = 30,
+    min_exposure_body_bytes: int = 128,
     financial_verify_400_threshold: int = 20,
     financial_write_err_threshold: int = 10,
     financial_write_hits_threshold: int = 50,
@@ -458,7 +463,11 @@ def evaluate_security_events(
     sensitive_by_ip: dict[str, list[AccessRecord]] = defaultdict(list)
     for rec in records:
         if rec.status == 200 and sensitive_path_re.match(rec.path):
-            if not is_spa_fallback_false_positive(rec, spa_fallback_domains=spa_dom_set):
+            if not is_spa_fallback_false_positive(
+                rec,
+                spa_fallback_domains=spa_dom_set,
+                min_real_body_bytes=min_exposure_body_bytes,
+            ):
                 sensitive_by_ip[rec.client_ip].append(rec)
 
     for ip, recs in sensitive_by_ip.items():
@@ -566,7 +575,11 @@ def evaluate_security_events(
                 rec.domain in fin_t0_set
                 and rec.status == 200
                 and _FINANCIAL_DOC_CONSOLE_PATH_RE.search(rec.path)
-                and not is_spa_fallback_false_positive(rec, spa_fallback_domains=spa_dom_set)
+                and not is_spa_fallback_false_positive(
+                    rec,
+                    spa_fallback_domains=spa_dom_set,
+                    min_real_body_bytes=min_exposure_body_bytes,
+                )
             ):
                 fin_doc_by_ip[rec.client_ip].append(rec)
 
@@ -597,7 +610,7 @@ def evaluate_security_events(
                 )
             )
 
-        # 4c. Targeted exploit/doc probe on T0 financial domains (elevated to P0 at >= 3 hits)
+        # 4c. Targeted exploit/doc probe on T0 financial domains (P1 for drive-by scans, P0 at >= 30 hits)
         fin_probe_by_ip: dict[str, list[AccessRecord]] = defaultdict(list)
         for rec in records:
             if rec.domain in fin_t0_set and rec.status != 403:
@@ -607,6 +620,7 @@ def evaluate_security_events(
         for ip, recs in fin_probe_by_ip.items():
             if len(recs) < financial_probe_threshold:
                 continue
+            priority = "P0" if len(recs) >= financial_probe_p0_threshold else "P1"
             domains = [d for d, _ in Counter(r.domain for r in recs).most_common(5)]
             for d in domains:
                 promoted_financial_keys.add((ip, d))
@@ -616,8 +630,8 @@ def evaluate_security_events(
             findings.append(
                 SecurityFinding(
                     rule_id="financial_targeted_probe",
-                    priority="P0",
-                    title="支付/充值/计费/兑换核心站点遭定向渗透扫描",
+                    priority=priority,
+                    title="支付/充值/计费/兑换核心站点遭高频定向渗透扫描",
                     attacker_ip=ip,
                     count=len(recs),
                     domains=domains,

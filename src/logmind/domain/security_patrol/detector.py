@@ -443,6 +443,8 @@ class SecurityPatrolService:
             bruteforce_p0_threshold=settings.security_patrol_bruteforce_p0_threshold,
             exploit_threshold=settings.security_patrol_exploit_threshold,
             financial_probe_threshold=settings.security_patrol_financial_probe_threshold,
+            financial_probe_p0_threshold=settings.security_patrol_financial_probe_p0_threshold,
+            min_exposure_body_bytes=settings.security_patrol_min_exposure_body_bytes,
             financial_verify_400_threshold=settings.security_patrol_financial_verify_400_threshold,
             financial_write_err_threshold=settings.security_patrol_financial_write_err_threshold,
             financial_write_hits_threshold=settings.security_patrol_financial_write_hits_threshold,
