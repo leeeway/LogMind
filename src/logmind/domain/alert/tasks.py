@@ -761,7 +761,7 @@ async def _evaluate_keyword_alert_rules(session, biz, since: datetime, now: date
         query = {
             "size": 5,
             "timeout": "6s",
-            "_source": ["message", "content", "msg", "@timestamp"],
+            "_source": ["message", "query", "class", "content", "msg", "@timestamp"],
             "sort": [{"@timestamp": {"order": "desc"}}],
             "query": {
                 "bool": {
@@ -769,7 +769,11 @@ async def _evaluate_keyword_alert_rules(session, biz, since: datetime, now: date
                         {"range": {"@timestamp": {"gte": since.isoformat(), "lt": now.isoformat()}}},
                         {
                             "bool": {
-                                "should": [{"match_phrase": {"message": kw}} for kw in keywords],
+                                "should": [
+                                    {"match_phrase": {field: kw}}
+                                    for kw in keywords
+                                    for field in ("message", "query")
+                                ],
                                 "minimum_should_match": 1,
                             }
                         },
@@ -785,10 +789,12 @@ async def _evaluate_keyword_alert_rules(session, biz, since: datetime, now: date
         if total < min_count:
             continue
 
+        from logmind.domain.log.service import LogService
+
         samples = []
         for hit in hits_obj.get("hits", []):
             src = hit.get("_source", {})
-            msg = src.get("message") or src.get("content") or src.get("msg") or ""
+            msg = LogService._extract_message(src)
             if msg:
                 samples.append(str(msg))
 
@@ -904,7 +910,9 @@ async def _maybe_send_flash_alert(
             resp = await es.mget(docs=[{"_index": ref["index"], "_id": ref["id"]}])
             docs = resp.get("docs", [])
             if docs and docs[0].get("found"):
-                sample_message = str((docs[0].get("_source") or {}).get("message", ""))[:300]
+                from logmind.domain.log.service import LogService
+
+                sample_message = LogService._extract_message(docs[0].get("_source") or {})[:300]
         except Exception:
             sample_message = ""
 

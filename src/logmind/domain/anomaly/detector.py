@@ -200,12 +200,14 @@ class AnomalyDetector:
         time_range = {"range": {"@timestamp": {"gte": since.isoformat(), "lt": until.isoformat()}}}
 
         def _collect_faults(hits: list[dict]) -> tuple[int, list[dict]]:
+            from logmind.domain.log.service import LogService
+
             count = 0
             refs: list[dict] = []
             patterns: set[str] = set()
             for hit in hits:
                 src = hit.get("_source", {})
-                message = src.get("message") or src.get("content") or src.get("msg") or ""
+                message = LogService._extract_message(src)
                 if is_concrete_fault(message):
                     count += 1
                     pattern = event_key(message)
@@ -234,7 +236,7 @@ class AnomalyDetector:
                 "timeout": "8s",
                 "query": fast_query,
                 "sort": [{"@timestamp": {"order": "desc"}}],
-                "_source": ["message", "content", "msg"],
+                "_source": ["message", "query", "class", "content", "msg"],
             },
         )
         hits = response.get("hits", {}).get("hits", [])
@@ -244,13 +246,18 @@ class AnomalyDetector:
 
         # Stage 2: Lightweight phrase probe for exceptions logged in info/debug files
         focused_signals = EXCEPTION_SIGNALS + INFRA_SIGNALS[:12]
+        fallback_should = [
+            {"match_phrase": {field: s}}
+            for s in focused_signals
+            for field in ("message", "query")
+        ]
         fallback_query = {
             "bool": {
                 "filter": [
                     time_range,
                     {
                         "bool": {
-                            "should": [{"match_phrase": {"message": s}} for s in focused_signals],
+                            "should": fallback_should,
                             "minimum_should_match": 1,
                         }
                     },
@@ -264,7 +271,7 @@ class AnomalyDetector:
                 "timeout": "6s",
                 "query": fallback_query,
                 "sort": [{"@timestamp": {"order": "desc"}}],
-                "_source": ["message", "content", "msg"],
+                "_source": ["message", "query", "class", "content", "msg"],
             },
         )
         fb_hits = fb_response.get("hits", {}).get("hits", [])
