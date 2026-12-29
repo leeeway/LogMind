@@ -179,3 +179,36 @@ async def test_log_service_forwards_data_source_id():
         res = await svc.search_logs(req)
         assert res.total == 0
         mock_get.assert_awaited_once_with("ds-custom-1")
+
+
+@pytest.mark.asyncio
+async def test_kibana_proxy_mget_falls_back_to_internal_search():
+    from logmind.core.elasticsearch import KibanaProxyClient
+
+    client = KibanaProxyClient(base_url="https://kibana.example.com")
+    client._proxy_request = AsyncMock(
+        side_effect=RuntimeError(
+            'Kibana proxy HTTP 400 for _mget: {"statusCode":400,"message":"uri [/api/console/proxy] with method [post] exists but is not available with the current configuration"}'
+        )
+    )
+    client._internal_search = AsyncMock(
+        return_value={
+            "hits": {
+                "hits": [
+                    {"_index": "app-2026.12.29", "_id": "doc-1", "_source": {"query": "boom"}},
+                ]
+            }
+        }
+    )
+
+    resp = await client.mget(
+        docs=[
+            {"_index": "app-2026.12.29", "_id": "doc-1"},
+            {"_index": "app-2026.12.29", "_id": "doc-missing"},
+        ]
+    )
+    assert client._use_internal_search is True
+    assert len(resp["docs"]) == 2
+    assert resp["docs"][0]["found"] is True
+    assert resp["docs"][0]["_source"]["query"] == "boom"
+    assert resp["docs"][1]["found"] is False

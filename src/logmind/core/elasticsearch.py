@@ -320,8 +320,65 @@ class KibanaProxyClient:
         payload: dict[str, Any] = dict(body) if body else {}
         if docs is not None:
             payload["docs"] = docs
+
+        async def _mget_via_internal() -> dict[str, Any]:
+            doc_specs = list(payload.get("docs") or [])
+            if not doc_specs and payload.get("ids") and index:
+                doc_specs = [{"_index": index, "_id": str(i)} for i in payload["ids"]]
+            if not doc_specs:
+                return {"docs": []}
+
+            by_index: dict[str, list[str]] = {}
+            for spec in doc_specs:
+                idx = str(spec.get("_index") or index or "").strip()
+                doc_id = str(spec.get("_id") or "").strip()
+                if idx and doc_id:
+                    by_index.setdefault(idx, []).append(doc_id)
+
+            found_map: dict[tuple[str, str], dict[str, Any]] = {}
+            for idx, ids in by_index.items():
+                unique_ids = list(dict.fromkeys(ids))
+                raw = await self._internal_search(
+                    idx,
+                    {
+                        "size": len(unique_ids),
+                        "query": {"ids": {"values": unique_ids}},
+                    },
+                )
+                for hit in (raw.get("hits") or {}).get("hits") or []:
+                    h_idx = str(hit.get("_index") or idx)
+                    h_id = str(hit.get("_id") or "")
+                    entry = {
+                        "_index": h_idx,
+                        "_id": h_id,
+                        "found": True,
+                        "_source": hit.get("_source") or {},
+                    }
+                    found_map[(idx, h_id)] = entry
+                    found_map[(h_idx, h_id)] = entry
+
+            results: list[dict[str, Any]] = []
+            for spec in doc_specs:
+                idx = str(spec.get("_index") or index or "").strip()
+                doc_id = str(spec.get("_id") or "").strip()
+                hit_doc = found_map.get((idx, doc_id))
+                if hit_doc is not None:
+                    results.append(hit_doc)
+                else:
+                    results.append({"_index": idx, "_id": doc_id, "found": False})
+            return {"docs": results}
+
+        if self._use_internal_search:
+            return await _mget_via_internal()
+
         es_path = f"{index}/_mget" if index else "_mget"
-        return await self._proxy_request(es_path, method="POST", payload=payload)
+        try:
+            return await self._proxy_request(es_path, method="POST", payload=payload)
+        except RuntimeError as exc:
+            if self._is_console_proxy_unavailable(exc):
+                self._use_internal_search = True
+                return await _mget_via_internal()
+            raise
 
     async def probe_saved_objects(self) -> int:
         url = (
