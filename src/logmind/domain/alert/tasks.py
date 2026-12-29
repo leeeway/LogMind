@@ -344,6 +344,17 @@ async def _patrol_single(business_line_id: str):
         # Inspect content as well as configured language: mislabelled C# sites
         # must not miss exceptions. The parser requires .NET/SDK evidence.
         biz_ds_id = getattr(biz, "data_source_id", None)
+        biz_default_filters: dict = {}
+        raw_df = getattr(biz, "default_filters", None)
+        if isinstance(raw_df, dict):
+            biz_default_filters = raw_df
+        elif isinstance(raw_df, str) and raw_df.strip():
+            try:
+                parsed_df = json.loads(raw_df)
+                if isinstance(parsed_df, dict):
+                    biz_default_filters = parsed_df
+            except Exception:
+                biz_default_filters = {}
         detect_kwargs: dict = {
             "index_pattern": biz.es_index_pattern,
             "window_minutes": settings.effective_anomaly_window_minutes,
@@ -354,6 +365,8 @@ async def _patrol_single(business_line_id: str):
         }
         if biz_ds_id:
             detect_kwargs["data_source_id"] = biz_ds_id
+        if biz_default_filters:
+            detect_kwargs["extra_filters"] = biz_default_filters
         anomaly = await anomaly_detector.detect(**detect_kwargs)
         metadata = {
             "trigger": anomaly.trigger,

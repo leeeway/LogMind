@@ -798,6 +798,22 @@ async def _execute_analysis(task_id: str):
     full_log_analysis = bool(query_params.get("full_log_analysis", False))
     severity_override = query_params.get("severity")
 
+    biz_default_filters: dict = {}
+    raw_biz_df = getattr(biz, "default_filters", None)
+    if isinstance(raw_biz_df, dict):
+        biz_default_filters = dict(raw_biz_df)
+    elif isinstance(raw_biz_df, str) and raw_biz_df.strip():
+        try:
+            parsed_df = json.loads(raw_biz_df)
+            if isinstance(parsed_df, dict):
+                biz_default_filters = parsed_df
+        except Exception:
+            biz_default_filters = {}
+    merged_extra_filters = {
+        **biz_default_filters,
+        **(query_params.get("extra_filters") or {}),
+    }
+
     ctx = PipelineContext(
         tenant_id=task.tenant_id,
         task_id=task_id,
@@ -815,7 +831,7 @@ async def _execute_analysis(task_id: str):
         time_from=task.time_from,
         time_to=task.time_to,
         query=query_params.get("query", ""),
-        extra_filters=query_params.get("extra_filters", {}),
+        extra_filters=merged_extra_filters,
         provider_config_id=task.provider_config_id or "",
         prompt_template_id=task.prompt_template_id or "",
         # Priority Decision Engine config from BusinessLine

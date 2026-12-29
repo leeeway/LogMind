@@ -53,6 +53,23 @@ class AnomalyDetector:
     Fast execution (~100ms per service) using ES aggregations only.
     """
 
+    @staticmethod
+    def _build_extra_filter_clauses(extra_filters: dict | None) -> list[dict]:
+        """Convert business-line default_filters dict into ES bool.filter clauses."""
+        if not extra_filters or not isinstance(extra_filters, dict):
+            return []
+        clauses: list[dict] = []
+        for field, value in extra_filters.items():
+            if not field or value is None or value == "":
+                continue
+            if isinstance(value, list):
+                clauses.append({"terms": {field: value}})
+            elif isinstance(value, str) and "*" in value:
+                clauses.append({"wildcard": {field: value}})
+            else:
+                clauses.append({"term": {field: value}})
+        return clauses
+
     async def detect(
         self,
         index_pattern: str,
@@ -62,6 +79,7 @@ class AnomalyDetector:
         until: datetime | None = None,
         inspect_concrete_faults: bool = False,
         data_source_id: str | None = None,
+        extra_filters: dict | None = None,
     ) -> AnomalyResult:
         """
         Detect anomaly for a single service/index pattern.
@@ -88,6 +106,7 @@ class AnomalyDetector:
                 since=now - timedelta(minutes=window_minutes),
                 until=now,
                 severity_threshold=severity_threshold,
+                extra_filters=extra_filters,
             )
 
             # 2. Historical baseline (24h hourly buckets)
@@ -98,6 +117,7 @@ class AnomalyDetector:
                 until=now - timedelta(minutes=window_minutes),
                 bucket_minutes=window_minutes,
                 severity_threshold=severity_threshold,
+                extra_filters=extra_filters,
             )
 
             # 3. Z-Score
@@ -144,7 +164,7 @@ class AnomalyDetector:
             if inspect_concrete_faults:
                 try:
                     result.concrete_faults, result.evidence_refs = await self._concrete_faults(
-                        es, index_pattern, window_start, now
+                        es, index_pattern, window_start, now, extra_filters=extra_filters
                     )
                 except Exception as cf_err:
                     logger.warning(
@@ -182,7 +202,9 @@ class AnomalyDetector:
                 detail=f"检测失败: {type(e).__name__}",
             )
 
-    async def _concrete_faults(self, es, index, since, until) -> tuple[int, list[dict]]:
+    async def _concrete_faults(
+        self, es, index, since, until, extra_filters: dict | None = None
+    ) -> tuple[int, list[dict]]:
         """
         Inspect current-window candidates for concrete exceptions without
         overloading high-volume ES indices.
@@ -220,12 +242,15 @@ class AnomalyDetector:
                         patterns.add(pattern)
             return count, refs
 
+        extra_clauses = self._build_extra_filter_clauses(extra_filters)
+
         # Stage 1: Fast error-severity query (structured level/filetype only, no leading wildcards)
         fast_query = {
             "bool": {
                 "filter": [
                     time_range,
                     self._build_severity_filter("error"),
+                    *extra_clauses,
                 ]
             }
         }
@@ -261,6 +286,7 @@ class AnomalyDetector:
                             "minimum_should_match": 1,
                         }
                     },
+                    *extra_clauses,
                 ]
             }
         }
@@ -284,6 +310,7 @@ class AnomalyDetector:
         since: datetime,
         until: datetime,
         severity_threshold: str = "error",
+        extra_filters: dict | None = None,
     ) -> int:
         """Count logs at or above the configured severity in a time window."""
         body = {
@@ -301,6 +328,7 @@ class AnomalyDetector:
                             }
                         },
                         self._build_severity_filter(severity_threshold),
+                        *self._build_extra_filter_clauses(extra_filters),
                     ]
                 }
             },
@@ -316,6 +344,7 @@ class AnomalyDetector:
         until: datetime,
         bucket_minutes: int = 5,
         severity_threshold: str = "error",
+        extra_filters: dict | None = None,
     ) -> tuple[float, float]:
         """
         Compute mean and stddev of error counts over historical window.
@@ -337,6 +366,7 @@ class AnomalyDetector:
                             }
                         },
                         self._build_severity_filter(severity_threshold),
+                        *self._build_extra_filter_clauses(extra_filters),
                     ]
                 }
             },

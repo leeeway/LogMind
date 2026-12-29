@@ -145,3 +145,34 @@ async def test_concrete_faults_detects_exceptions_in_query_field():
     assert refs[0]["id"] == "doc-q1"
     requested_source = fake_es.search.await_args.kwargs["body"]["_source"]
     assert "query" in requested_source and "class" in requested_source
+
+
+@pytest.mark.asyncio
+async def test_anomaly_detector_applies_extra_filters_to_all_queries(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from logmind.domain.anomaly.detector import AnomalyDetector
+
+    fake_es = SimpleNamespace(
+        search=AsyncMock(
+            side_effect=[
+                {"hits": {"total": {"value": 0}}},
+                {"aggregations": {"timeline": {"buckets": []}}},
+                {"hits": {"hits": []}},
+                {"hits": {"hits": []}},
+            ]
+        )
+    )
+    monkeypatch.setattr("logmind.core.elasticsearch.get_log_client", AsyncMock(return_value=fake_es))
+
+    await AnomalyDetector().detect(
+        index_pattern="shared-stream-*",
+        inspect_concrete_faults=True,
+        extra_filters={"kubernetes.namespace.keyword": "prod-ns"},
+    )
+
+    assert fake_es.search.await_count == 4
+    for call in fake_es.search.await_args_list:
+        filters = call.kwargs["body"]["query"]["bool"]["filter"]
+        assert {"term": {"kubernetes.namespace.keyword": "prod-ns"}} in filters
