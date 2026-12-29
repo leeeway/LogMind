@@ -30,6 +30,21 @@ _FIELDS = (
 )
 
 
+def _truncate_at_sentence(text: str, limit: int = 500) -> str:
+    """Truncate text cleanly at a sentence boundary without cutting mid-sentence."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    window = cleaned[:limit]
+    min_pos = min(40, limit // 4)
+    for sep in ("。", "！", "？", "\n", "；", ";", ". ", "! ", "? "):
+        pos = window.rfind(sep)
+        if pos >= min_pos:
+            end = pos + (0 if sep == "\n" else len(sep.rstrip()))
+            return window[:end].rstrip("，,；;：: ")
+    return window.rstrip("，,；;：: ") + "…"
+
+
 def notification_summary(findings):
     """One task, one notification; retain full findings in analysis_results."""
     from difflib import SequenceMatcher
@@ -60,9 +75,8 @@ def notification_summary(findings):
     primary = dict(candidates[0])
     if len(unique) > 1:
         # Do not multiply webhook messages by the number of model output items.
-        primary["content"] = (
-            primary["content"][:260] + f"；另有 {len(unique) - 1} 项分析结论，详见后台。"
-        )
+        head = _truncate_at_sentence(primary["content"], limit=500).rstrip("。；; ")
+        primary["content"] = f"{head}；另有 {len(unique) - 1} 项分析结论，详见后台。"
     return [primary]
 
 

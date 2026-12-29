@@ -208,6 +208,24 @@ def test_distinct_findings_keep_highest_priority_and_indicate_more():
     assert result[0]["content"] == "数据库写入失败"
 
 
+def test_multi_critical_findings_truncate_at_sentence_boundary():
+    first_sentence = "最底层异常为 SocketTimeoutException，数据库查询超时导致消息处理失败。"
+    second_sentence = "影响范围覆盖多个活跃会话节点，需排查主库慢查询与连接池水位。"
+    tail_filler = "附加排查明细说明" * 60
+    long_content = first_sentence + second_sentence + tail_filler
+    result = notification_summary(
+        [
+            {"result_type": "root_cause", "content": long_content, "severity": "critical"},
+            {"result_type": "anomaly", "content": "Redis 集群连接断开触发熔断。", "severity": "critical"},
+        ]
+    )
+    assert len(result) == 1
+    content = result[0]["content"]
+    assert content.endswith("；另有 1 项分析结论，详见后台。")
+    assert "最底层异常为 SocketTimeoutException" in content
+    assert "附加排查明细说" not in content
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("severity", ["info", "warning", "error", None])
 async def test_old_noncritical_checkpoint_is_suppressed(delivery_env, monkeypatch, severity):
