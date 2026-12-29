@@ -185,6 +185,8 @@ class SecurityFinding:
     body_sizes: list[int] = field(default_factory=list)
     latest_time: str = ""
     recommendation: str = ""
+    webhook_url: str = ""
+    source_name: str = ""
 
     @property
     def dedup_key(self) -> str:
@@ -264,6 +266,12 @@ def parse_access_hit(
         uri = parts[0]
     path = uri.split("?", 1)[0]
 
+    # Ignore Istio/Envoy unrouted 404 noise (e.g. random scanners hitting raw public IPs)
+    response_flags = str(obj.get("response_flags") or "").strip()
+    status_code = _safe_int(obj.get("status"), 0)
+    if response_flags == "NoRouteFound" and status_code == 404:
+        return None
+
     return AccessRecord(
         client_ip=client_ip,
         domain=domain,
@@ -271,7 +279,7 @@ def parse_access_hit(
         method=method,
         path=path,
         raw_request=raw_req[:240],
-        status=_safe_int(obj.get("status"), 0),
+        status=status_code,
         body_bytes=_safe_int(obj.get("body_bytes_sent") or obj.get("bytes_sent"), 0),
         timestamp=str(obj.get("time_local") or obj.get("@timestamp") or ""),
         user_agent=str(obj.get("http_user_agent") or "")[:120],
@@ -325,6 +333,41 @@ def _is_multi_path_same_size_spa_fallback(
         if max(sizes) - min(sizes) > max_size_spread:
             return False
     return True
+
+
+def _is_unbreached_financial_probe(
+    recs: list[AccessRecord],
+    *,
+    spa_fallback_domains: frozenset[str],
+    min_real_body_bytes: int,
+) -> bool:
+    """Return True when all probe responses are 404/405 or SPA fallback fake-200s.
+
+    Pure 404/405 blind scans (e.g. PHPUnit payloads against a .NET/Java site)
+    and multi-path identical-size SPA fallback HTML responses (e.g. fixed 749B
+    on ``spa.example.com``) never reached real backend handlers and should stay
+    at P1 instead of paging P0.
+    """
+    if not recs:
+        return True
+    non_200 = [r for r in recs if r.status != 200]
+    if any(r.status not in (404, 405) for r in non_200):
+        return False
+    ok_200 = [r for r in recs if r.status == 200]
+    if not ok_200:
+        return True
+    remaining_200 = [
+        r
+        for r in ok_200
+        if not is_spa_fallback_false_positive(
+            r,
+            spa_fallback_domains=spa_fallback_domains,
+            min_real_body_bytes=min_real_body_bytes,
+        )
+    ]
+    if not remaining_200:
+        return True
+    return _is_multi_path_same_size_spa_fallback(remaining_200)
 
 
 def _block_location_hint(
@@ -620,7 +663,16 @@ def evaluate_security_events(
         for ip, recs in fin_probe_by_ip.items():
             if len(recs) < financial_probe_threshold:
                 continue
-            priority = "P0" if len(recs) >= financial_probe_p0_threshold else "P1"
+            unbreached = _is_unbreached_financial_probe(
+                recs,
+                spa_fallback_domains=spa_dom_set,
+                min_real_body_bytes=min_exposure_body_bytes,
+            )
+            priority = (
+                "P0"
+                if (len(recs) >= financial_probe_p0_threshold and not unbreached)
+                else "P1"
+            )
             domains = [d for d, _ in Counter(r.domain for r in recs).most_common(5)]
             for d in domains:
                 promoted_financial_keys.add((ip, d))

@@ -437,6 +437,36 @@ def test_financial_targeted_probe_is_p1_for_driveby_and_p0_for_sustained():
     assert findings_p0[0].priority == "P0"
     assert "external-ingress-nginx" in findings_p0[0].recommendation
 
+    # Pure 404 blind scan (e.g. PHPUnit against .NET/Java) >= 30 hits -> stays P1 (no P0 spam)
+    pure_404 = [
+        parse_access_hit(_mk_hit(ip="198.51.100.149", domain="api-billing.example.com", request=f"GET /v{i}/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php HTTP/1.1", status=404, body_bytes=162))
+        for i in range(37)
+    ]
+    findings_404 = evaluate_security_events(
+        [r for r in pure_404 if r],
+        financial_domains=_TEST_FIN_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    assert [f.rule_id for f in findings_404] == ["financial_targeted_probe"]
+    assert findings_404[0].priority == "P1"
+
+    # Multi-path identical-size SPA fallback fake-200 + 405 (e.g. spa.example.com 749B) >= 30 hits -> stays P1
+    spa_paths = ["/.env", "/index.php", "/.git/config", "/actuator/env"]
+    spa_fake_200 = [
+        parse_access_hit(_mk_hit(ip="198.51.100.150", domain="api-billing.example.com", request=f"GET {spa_paths[i % len(spa_paths)]} HTTP/1.1", status=200, body_bytes=749))
+        for i in range(40)
+    ] + [
+        parse_access_hit(_mk_hit(ip="198.51.100.150", domain="api-billing.example.com", request="POST /.env HTTP/1.1", status=405, body_bytes=150))
+        for _ in range(3)
+    ]
+    findings_spa = evaluate_security_events(
+        [r for r in spa_fake_200 if r],
+        financial_domains=_TEST_FIN_DOMAINS,
+        ingress_domains=_TEST_INGRESS_DOMAINS,
+    )
+    assert [f.rule_id for f in findings_spa] == ["financial_targeted_probe"]
+    assert findings_spa[0].priority == "P1"
+
 
 def test_financial_verify_400_and_callback_abuse_respects_normal_user_typos():
     records = []
@@ -559,3 +589,115 @@ async def test_trading_scraper_es_aggregation_p1_and_p0(monkeypatch):
     assert by_ip["198.51.100.163"].priority == "P1"
     assert by_ip["198.51.100.11"].priority == "P0"
     assert by_ip["198.51.100.11"].rule_id == "trading_scraper_abuse"
+
+
+def test_parse_access_hit_ignores_istio_noroutefound_404():
+    raw_hit = {
+        "_source": {
+            "client_ip": "198.51.100.77",
+            "server_name": "203.0.113.5",
+            "request": "GET /.env HTTP/1.1",
+            "status": "404",
+            "body_bytes_sent": "0",
+            "response_flags": "NoRouteFound",
+        }
+    }
+    assert parse_access_hit(raw_hit, source="ingress") is None
+
+    routed_hit = {
+        "_source": {
+            **raw_hit["_source"],
+            "server_name": "cs-admin.example.com",
+            "status": "200",
+            "body_bytes_sent": "512",
+            "response_flags": "-",
+        }
+    }
+    rec = parse_access_hit(routed_hit, source="ingress")
+    assert rec is not None and rec.status == 200 and rec.domain == "cs-admin.example.com"
+
+
+@pytest.mark.asyncio
+async def test_extra_sources_patrol_routes_to_dedicated_webhook(monkeypatch):
+    import json
+    from logmind.core import config as cfg_mod
+    from logmind.domain.security_patrol.tasks import _run_scheduled_security_patrol
+
+    class _FakeRedis:
+        async def smembers(self, _key):
+            return set()
+
+        async def get(self, _key):
+            return None
+
+        async def setex(self, _key, _ttl, _val):
+            return True
+
+    monkeypatch.setattr("logmind.core.redis.get_redis_client", lambda: _FakeRedis())
+    extra_cfg = json.dumps(
+        [
+            {
+                "name": "secondary-cs",
+                "data_source_id": "ds-secondary-1",
+                "index": "secondary-istio-ingressgateway-master*",
+                "source": "ingress",
+                "webhook_url": "https://webhook.example.com/cs-channel",
+                "admin_domains": "cs-job.example.com",
+            }
+        ]
+    )
+    custom_settings = cfg_mod.Settings(
+        _env_file=None,
+        security_patrol_enabled=True,
+        security_patrol_p0_only=True,
+        security_patrol_live_verify_enabled=False,
+        security_patrol_webhook_url="https://webhook.example.com/default-channel",
+        security_patrol_extra_sources=extra_cfg,
+    )
+    monkeypatch.setattr("logmind.domain.security_patrol.detector.get_settings", lambda: custom_settings)
+    monkeypatch.setattr("logmind.domain.security_patrol.tasks.get_settings", lambda: custom_settings)
+
+    primary_es = MagicMock()
+    primary_es.search = AsyncMock(return_value={"hits": {"hits": []}})
+
+    secondary_es = MagicMock()
+    secondary_es.search = AsyncMock(
+        return_value={
+            "hits": {
+                "hits": [
+                    {
+                        "_source": {
+                            "client_ip": "198.51.100.88",
+                            "server_name": "cs-job.example.com",
+                            "request": "GET /actuator/env HTTP/1.1",
+                            "status": "200",
+                            "body_bytes_sent": "2048",
+                            "response_flags": "-",
+                            "host": {"name": "node-cs-1"},
+                        }
+                    }
+                ]
+            }
+        }
+    )
+
+    monkeypatch.setattr("logmind.core.elasticsearch.get_es_client", lambda: primary_es)
+    monkeypatch.setattr(
+        "logmind.core.elasticsearch.get_log_client",
+        AsyncMock(return_value=secondary_es),
+    )
+
+    sent_calls = []
+
+    async def _fake_send(markdown, webhook_url=None):
+        sent_calls.append((webhook_url, markdown))
+        return True
+
+    monkeypatch.setattr("logmind.domain.security_patrol.tasks.send_webhook_notification", _fake_send)
+
+    result = await _run_scheduled_security_patrol()
+    assert result["status"] == "alerted"
+    assert result["notified"] is True
+    assert len(sent_calls) == 1
+    assert sent_calls[0][0] == "https://webhook.example.com/cs-channel"
+    assert "cs-job.example.com" in sent_calls[0][1]

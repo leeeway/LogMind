@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import ipaddress
+import json
 import re
 from typing import Any
 
@@ -109,6 +110,69 @@ def build_nginx_security_query(settings: Settings) -> str:
             f"(server_name:({_lucene_or_quoted(nginx_fin_domains)}) AND "
             '("swagger" OR "api-docs" OR "doc.html" OR "druid" OR status:(400 OR 500)))'
         )
+    return f"{not_prefix}({' OR '.join(clauses)})"
+
+
+def parse_extra_sources(raw: str | None) -> list[dict[str, Any]]:
+    """Parse ``SECURITY_PATROL_EXTRA_SOURCES`` JSON array safely."""
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:
+        logger.warning("security_patrol_extra_sources_parse_failed", error=str(exc))
+        return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        index_pattern = str(item.get("index") or "").strip()
+        if not index_pattern:
+            continue
+        result.append(
+            {
+                "name": str(item.get("name") or index_pattern).strip(),
+                "data_source_id": str(item.get("data_source_id") or "").strip() or None,
+                "index": index_pattern,
+                "source": str(item.get("source") or "ingress").strip().lower(),
+                "webhook_url": str(item.get("webhook_url") or "").strip(),
+                "ignored_hosts": str(item.get("ignored_hosts") or "").strip(),
+                "spa_fallback_domains": str(item.get("spa_fallback_domains") or "").strip(),
+                "extra_sensitive_paths": str(item.get("extra_sensitive_paths") or "").strip(),
+                "admin_domains": str(item.get("admin_domains") or "").strip(),
+            }
+        )
+    return result
+
+
+def build_extra_source_security_query(
+    settings: Settings,
+    extra_source: dict[str, Any],
+    blocked_ips: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    """Build Lucene query for an additional patrol data source."""
+    ignored = parse_csv_set(settings.security_patrol_ignored_hosts) | parse_csv_set(
+        extra_source.get("ignored_hosts")
+    )
+    exclusions = ['NOT "git-upload-pack"'] + [f'NOT "{h}"' for h in sorted(ignored)]
+    not_prefix = " AND ".join(exclusions) + " AND "
+
+    clauses = list(
+        dict.fromkeys(
+            [
+                *_BASE_INGRESS_TERMS,
+                *_BASE_NGINX_TERMS,
+                '"/swagger"',
+                '"/api-docs"',
+                '"/doc.html"',
+                '"/druid"',
+            ]
+        )
+    )
+    if blocked_ips:
+        clauses.extend(f'"{ip}"' for ip in sorted(blocked_ips))
     return f"{not_prefix}({' OR '.join(clauses)})"
 
 
@@ -623,6 +687,96 @@ class SecurityPatrolService:
             for tf in trading_findings:
                 if tf.dedup_key not in existing_dedup:
                     findings.append(tf)
+
+        # Scan optional extra data sources (e.g. secondary Kibana/ES clusters)
+        extra_sources = parse_extra_sources(
+            getattr(settings, "security_patrol_extra_sources", "")
+        )
+        for extra_src in extra_sources:
+            extra_client = None
+            should_close_extra = False
+            try:
+                if extra_src.get("data_source_id"):
+                    from logmind.core.elasticsearch import get_log_client
+
+                    extra_client = await get_log_client(
+                        data_source_id=extra_src["data_source_id"]
+                    )
+                    should_close_extra = False
+                else:
+                    extra_client = es_client
+
+                extra_ignored = ",".join(
+                    p
+                    for p in (
+                        settings.security_patrol_ignored_hosts,
+                        extra_src.get("ignored_hosts", ""),
+                    )
+                    if p
+                )
+                extra_spa = ",".join(
+                    p
+                    for p in (
+                        settings.security_patrol_spa_fallback_domains,
+                        extra_src.get("spa_fallback_domains", ""),
+                    )
+                    if p
+                )
+                extra_sensitive = ",".join(
+                    p
+                    for p in (
+                        settings.security_patrol_extra_sensitive_paths,
+                        extra_src.get("extra_sensitive_paths", ""),
+                    )
+                    if p
+                )
+                extra_query = build_extra_source_security_query(
+                    settings, extra_src, blocked_ips=blocked_ips
+                )
+                extra_records = await self._query_es_records(
+                    extra_client,
+                    extra_src["index"],
+                    extra_query,
+                    window_start,
+                    window_end,
+                    source_label=extra_src["source"],
+                    ignored_hosts=extra_ignored,
+                )
+                if not extra_records:
+                    continue
+                extra_findings = evaluate_security_events(
+                    extra_records,
+                    blocked_ips=blocked_ips,
+                    allowlist_ips=combined_allowlist,
+                    financial_domains=extra_src.get("admin_domains", ""),
+                    internal_domains="",
+                    trading_domains="",
+                    ingress_domains="",
+                    spa_fallback_domains=extra_spa,
+                    ingress_node_prefixes=settings.security_patrol_ingress_node_prefixes,
+                    extra_sensitive_paths=extra_sensitive,
+                    trading_scraper_terms="",
+                    bruteforce_threshold=settings.security_patrol_bruteforce_threshold,
+                    bruteforce_p0_threshold=settings.security_patrol_bruteforce_p0_threshold,
+                    exploit_threshold=settings.security_patrol_exploit_threshold,
+                    financial_probe_threshold=settings.security_patrol_financial_probe_threshold,
+                    financial_probe_p0_threshold=settings.security_patrol_financial_probe_p0_threshold,
+                    min_exposure_body_bytes=settings.security_patrol_min_exposure_body_bytes,
+                )
+                for ef in extra_findings:
+                    ef.webhook_url = extra_src.get("webhook_url", "")
+                    ef.source_name = extra_src.get("name", "")
+                    findings.append(ef)
+            except Exception as exc:
+                logger.warning(
+                    "security_patrol_extra_source_failed",
+                    source_name=extra_src.get("name"),
+                    index=extra_src.get("index"),
+                    error=str(exc),
+                )
+            finally:
+                if should_close_extra and extra_client is not None:
+                    await extra_client.close()
 
         if settings.security_patrol_live_verify_enabled and findings:
             findings = await self._filter_verified_exposures(

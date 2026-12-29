@@ -49,32 +49,44 @@ async def _run_scheduled_security_patrol() -> dict:
             "notified": False,
         }
 
-    markdown = format_security_alert_markdown(notify_findings, window_start, window_end)
-    webhook_url = (
+    default_webhook_url = (
         settings.security_patrol_webhook_url
         or settings.http_access_webhook_url
         or settings.wechat_webhook_url
-        or None
+        or ""
     )
 
-    sent = await send_webhook_notification(
-        markdown,
-        webhook_url=webhook_url,
-    )
-    if sent:
-        await security_patrol_service.mark_cooled_down(
-            notify_findings,
-            cooldown_minutes=settings.security_patrol_cooldown_minutes,
+    # Route findings by per-source webhook override so secondary clusters can
+    # deliver security alerts to their own dedicated chat channel.
+    grouped: dict[str, list] = {}
+    for finding in notify_findings:
+        target = (getattr(finding, "webhook_url", "") or "").strip() or default_webhook_url
+        grouped.setdefault(target, []).append(finding)
+
+    any_sent = False
+    for target_webhook, group_findings in grouped.items():
+        markdown = format_security_alert_markdown(group_findings, window_start, window_end)
+        sent = await send_webhook_notification(
+            markdown,
+            webhook_url=target_webhook or None,
         )
+        if sent:
+            any_sent = True
+            await security_patrol_service.mark_cooled_down(
+                group_findings,
+                cooldown_minutes=settings.security_patrol_cooldown_minutes,
+            )
+
     logger.info(
         "security_patrol_completed",
         findings_count=len(findings),
         notified_count=len(notify_findings),
         p0_count=sum(1 for f in notify_findings if f.priority == "P0"),
-        notified=sent,
+        channels=len(grouped),
+        notified=any_sent,
     )
     return {
-        "status": "alerted" if sent else "detected",
+        "status": "alerted" if any_sent else "detected",
         "findings": len(findings),
-        "notified": sent,
+        "notified": any_sent,
     }

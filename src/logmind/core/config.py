@@ -121,6 +121,9 @@ class Settings(BaseSettings):
     security_patrol_trading_scraper_terms: str = ""
     security_patrol_ingress_index: str = "ingress-nginx-master-external-log*"
     security_patrol_nginx_index: str = "nginx-log-json*"
+    # Optional JSON array of additional data-source patrol targets, e.g.:
+    # [{"name":"cs","data_source_id":"...","index":"...","source":"ingress","webhook_url":"..."}]
+    security_patrol_extra_sources: str = ""
     security_patrol_bruteforce_threshold: int = 50
     security_patrol_bruteforce_p0_threshold: int = 500
     security_patrol_exploit_threshold: int = 5
