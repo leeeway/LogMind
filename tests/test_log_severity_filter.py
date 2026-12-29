@@ -91,3 +91,28 @@ def test_event_budget_keeps_latest_complete_evidence():
     assert "old-header\nold-stack" in rendered
     assert "recent-error\nInnerException: database timeout" in rendered
     assert "middle events omitted" in rendered
+
+
+def test_gy_log_level_and_query_body_fields_supported():
+    from logmind.domain.analysis.stages.log_preprocess import LogPreprocessStage
+    from logmind.domain.log.events import metadata
+    from logmind.domain.log.service import LogService, build_base_severity_filter
+
+    predicate = build_base_severity_filter("error")
+    should = predicate["bool"]["should"]
+    assert {"term": {"gy.log_level": "ERROR"}} in should
+    assert {"term": {"gy.log_level.keyword": "ERROR"}} in should
+
+    doc = {
+        "@timestamp": "2026-12-29T02:38:46.000Z",
+        "gy": {"log_level": "ERROR"},
+        "class": "com.zaxxer.hikari.pool.HikariPool",
+        "query": "HikariPool-1 - Exception during pool initialization.",
+        "kubernetes": {"deployment": {"name": "stream-worker-master"}},
+    }
+    assert LogService._extract_level(doc) == "error"
+    assert LogPreprocessStage._extract_level(doc) == "ERROR"
+    msg = LogService._extract_message(doc)
+    assert msg == "[com.zaxxer.hikari.pool.HikariPool] HikariPool-1 - Exception during pool initialization."
+    assert LogPreprocessStage._extract_message(doc) == msg
+    assert metadata(doc)["domain"] == "stream-worker-master"

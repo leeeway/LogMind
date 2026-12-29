@@ -115,15 +115,18 @@ def metadata(source: dict) -> dict:
         return value if isinstance(value, dict) else {}
 
     gy, image, host, agent = (obj(k) for k in ("gy", "image", "host", "agent"))
-    k8s_pod = obj("kubernetes").get("pod")
+    k8s = obj("kubernetes")
+    k8s_pod = k8s.get("pod")
+    k8s_deploy = k8s.get("deployment")
     pod = gy.get("podname") or (k8s_pod.get("name", "") if isinstance(k8s_pod, dict) else "")
+    deploy_name = k8s_deploy.get("name", "") if isinstance(k8s_deploy, dict) else ""
     version = image.get("version") or ""
     version_source = "image.version" if version else ""
     suffix = re.search(r"_(v?\d+(?:\.\d+)+(?:[-+][\w.-]+)?)$", str(pod))
     if not version and suffix:
         version, version_source = suffix.group(1), "gy.podname"
     return {
-        "domain": gy.get("domain") or gy.get("service") or "",
+        "domain": gy.get("domain") or gy.get("service") or deploy_name or "",
         "branch": gy.get("branch", ""),
         "filetype": gy.get("filetype", ""),
         "pod_name": pod,

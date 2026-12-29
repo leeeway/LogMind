@@ -191,7 +191,15 @@ def build_base_severity_filter(
     }.get(normalized, [normalized, normalized.upper()])
 
     severity_should: list[dict] = []
-    for field in ("level", "level.keyword", "log.level", "severity", "loglevel"):
+    for field in (
+        "level",
+        "level.keyword",
+        "log.level",
+        "gy.log_level",
+        "gy.log_level.keyword",
+        "severity",
+        "loglevel",
+    ):
         for value in level_values:
             severity_should.append({"term": {field: value}})
 
@@ -212,7 +220,8 @@ def build_base_severity_filter(
     # 1) message.keyword has ignore_above=256 on live ES indices;
     # 2) N filetypes * 23 leading wildcards caused 92 regex scans per query and ES timeouts.
     explicit = [
-        {"exists": {"field": field}} for field in ("level", "log.level", "severity", "loglevel")
+        {"exists": {"field": field}}
+        for field in ("level", "log.level", "gy.log_level", "severity", "loglevel")
     ]
     for filetype in dict.fromkeys(f.lower() for f in _SEVERITY_FILETYPE_MAP.get(normalized, [])):
         severity_should.append(
@@ -860,7 +869,7 @@ class LogService:
           4. Message keyword fallback
         """
         # 1. Dedicated level fields
-        for field in ["level", "log.level", "severity", "loglevel"]:
+        for field in ["level", "log.level", "gy.log_level", "severity", "loglevel"]:
             parts = field.split(".")
             val = source
             for p in parts:
@@ -915,9 +924,13 @@ class LogService:
     @staticmethod
     def _extract_message(source: dict) -> str:
         """Extract message from varied field names."""
-        for field in ["message", "msg", "log", "content"]:
-            if field in source and isinstance(source[field], str):
-                return source[field]
+        for field in ["message", "query", "msg", "log", "content"]:
+            val = source.get(field)
+            if isinstance(val, str) and val:
+                if field == "query":
+                    cls = str(source.get("class") or "").strip()
+                    return f"[{cls}] {val}" if cls and not val.startswith(f"[{cls}]") else val
+                return val
         return json.dumps(source, ensure_ascii=False)[:500]
 
     @staticmethod

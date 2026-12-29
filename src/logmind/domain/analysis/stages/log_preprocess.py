@@ -726,8 +726,12 @@ class LogPreprocessStage(PipelineStage):
     def _extract_message(source: dict) -> str:
         from logmind.domain.log.csharp import parse_dotnet
 
-        for field_name in ["message", "msg", "log", "content"]:
+        for field_name in ["message", "query", "msg", "log", "content"]:
             val = source.get(field_name)
-            if isinstance(val, str):
+            if isinstance(val, str) and val:
+                if field_name == "query":
+                    cls = str(source.get("class") or "").strip()
+                    if cls and not val.startswith(f"[{cls}]"):
+                        val = f"[{cls}] {val}"
                 return parse_dotnet(val).message
         return str(source)[:500]
